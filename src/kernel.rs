@@ -228,7 +228,6 @@ The check host must bind to 127.0.0.1 only. Binding to all interfaces is not per
     }
 }
 
-
 /// Laboratory report after restore. This is not a record. This is not a sixth identity record.
 /// This report must not include issuer.secret, biscuit.secret, holder secrets, or member-two secrets.
 #[derive(Debug, Clone, Serialize)]
@@ -307,6 +306,9 @@ issuance_log_leaf_count: {issuance_log_leaf_count}\n",
 }
 
 const CHALLENGE_WINDOW_SECONDS: u64 = 60;
+/// Bound on live verifier challenge slots in this host process.
+/// Expired and spent-past-expiry entries are evicted before insert and lookup.
+const MAX_VERIFIER_CHALLENGES: usize = 4096;
 
 /// Short laboratory window after rotate before the old issuer key is past its kill date.
 /// This is laboratory single-key rotate. This is not threshold issuance.
@@ -562,11 +564,8 @@ impl Kernel {
                 "The issuer member secret path is required. A missing path writes issuer-member-*.secret under the data directory. Stolen store files must not include member two. The check fails closed.",
             )
         })?;
-        self.store.save_member_secret_at(
-            path,
-            &public_key,
-            &pair.secret_key_hexadecimal,
-        )?;
+        self.store
+            .save_member_secret_at(path, &public_key, &pair.secret_key_hexadecimal)?;
         issuer.public_keys.push(public_key.clone());
         if !issuer
             .accepted_issuer_public_keys
@@ -1358,6 +1357,12 @@ impl Kernel {
             .verifier_challenges
             .lock()
             .expect("verifier challenge lock");
+        Self::sweep_verifier_challenges(&mut slots, issued);
+        if slots.len() >= MAX_VERIFIER_CHALLENGES {
+            return Err(Error::denied(
+                "The verifier challenge table is full. Expired challenges are evicted. The check fails closed.",
+            ));
+        }
         slots.insert(
             nonce.clone(),
             VerifierChallengeSlot {
@@ -1372,6 +1377,21 @@ impl Kernel {
             expires,
             challenge_message,
         })
+    }
+
+    fn sweep_verifier_challenges(
+        slots: &mut HashMap<String, VerifierChallengeSlot>,
+        now: DateTime<Utc>,
+    ) {
+        slots.retain(|_, slot| now <= slot.expires);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verifier_challenge_count(&self) -> usize {
+        self.verifier_challenges
+            .lock()
+            .expect("verifier challenge lock")
+            .len()
     }
 
     /// Sign a verifier challenge message with a local holder secret path.
@@ -2185,7 +2205,10 @@ impl Kernel {
     fn load_trusted_chain(&self, capability_id: &str) -> Result<Chain> {
         let mut chain = self.store.load_chain(capability_id)?;
         self.require_trusted_chain_issuer_signature(&chain)?;
-        if self.store.signed_kill_hits_capability(&chain.capability_id)? {
+        if self
+            .store
+            .signed_kill_hits_capability(&chain.capability_id)?
+        {
             chain.revoke_from_here = true;
         }
         Ok(chain)
@@ -2672,9 +2695,9 @@ impl Kernel {
         if mine.is_empty() {
             return Ok(false);
         }
-        Ok(mine.iter().all(|capability| {
-            Self::local_kill_log_hits_capability(&events, &capability.id)
-        }))
+        Ok(mine
+            .iter()
+            .all(|capability| Self::local_kill_log_hits_capability(&events, &capability.id)))
     }
 
     fn chain_has_revoke_from_here(&self, capability_id: &str) -> Result<bool> {
@@ -4261,22 +4284,27 @@ impl Kernel {
                     .verifier_challenges
                     .lock()
                     .expect("verifier challenge lock");
-                let slot = slots.get_mut(nonce).ok_or_else(|| {
-                    Error::denied(
-                        "The verifier challenge nonce is not present. Request a verifier challenge on this host. The check fails closed.",
-                    )
-                })?;
-                if slot.spent {
+                Self::sweep_verifier_challenges(&mut slots, now);
+                let (spent, expires, issued) = {
+                    let slot = slots.get(nonce).ok_or_else(|| {
+                        Error::denied(
+                            "The verifier challenge nonce is not present. Request a verifier challenge on this host. The check fails closed.",
+                        )
+                    })?;
+                    (slot.spent, slot.expires, slot.issued)
+                };
+                if spent {
                     return Err(Error::denied(
                         "This verifier challenge nonce was already spent. The check fails closed.",
                     ));
                 }
-                if now > slot.expires {
+                if now > expires {
+                    slots.remove(nonce);
                     return Err(Error::denied(
                         "This verifier challenge is past its time window. The check fails closed.",
                     ));
                 }
-                if now < slot.issued {
+                if now < issued {
                     return Err(Error::denied(
                         "The clock is before the verifier challenge issued time. The check fails closed.",
                     ));
@@ -4289,6 +4317,11 @@ impl Kernel {
                         )
                     },
                 )?;
+                let slot = slots.get_mut(nonce).ok_or_else(|| {
+                    Error::denied(
+                        "The verifier challenge nonce is not present. Request a verifier challenge on this host. The check fails closed.",
+                    )
+                })?;
                 slot.spent = true;
                 Ok(())
             }
@@ -4748,6 +4781,58 @@ mod tests {
             )
             .expect_err("re-use of a spent nonce must fail");
         assert!(error.to_string().contains("already spent"));
+    }
+
+    #[test]
+    fn expired_verifier_challenges_are_evicted_on_the_next_issue() {
+        let (_directory, kernel) = laboratory_kernel();
+        let start = Utc::now();
+        kernel.set_now_for_test(start);
+        kernel
+            .issue_verifier_challenge_with_lifetime(1)
+            .expect("issue the first verifier challenge");
+        kernel
+            .issue_verifier_challenge_with_lifetime(1)
+            .expect("issue the second verifier challenge");
+        assert_eq!(
+            kernel.verifier_challenge_count(),
+            2,
+            "live verifier challenges must stay until they expire"
+        );
+        kernel.set_now_for_test(start + Duration::seconds(2));
+        kernel
+            .issue_verifier_challenge()
+            .expect("issue after expiry must succeed");
+        assert_eq!(
+            kernel.verifier_challenge_count(),
+            1,
+            "expired verifier challenges must be evicted on the next issue"
+        );
+    }
+
+    #[test]
+    fn a_full_verifier_challenge_table_fails_closed() {
+        let (_directory, kernel) = laboratory_kernel();
+        let start = Utc::now();
+        kernel.set_now_for_test(start);
+        for _ in 0..MAX_VERIFIER_CHALLENGES {
+            kernel
+                .issue_verifier_challenge()
+                .expect("live verifier challenges under the bound must succeed");
+        }
+        assert_eq!(kernel.verifier_challenge_count(), MAX_VERIFIER_CHALLENGES);
+        let error = kernel
+            .issue_verifier_challenge()
+            .expect_err("a full verifier challenge table must fail closed");
+        assert!(
+            error.to_string().contains("full"),
+            "unexpected full-table error: {error}"
+        );
+        kernel.set_now_for_test(start + Duration::seconds(CHALLENGE_WINDOW_SECONDS as i64 + 1));
+        kernel
+            .issue_verifier_challenge()
+            .expect("expiry must free the verifier challenge table");
+        assert_eq!(kernel.verifier_challenge_count(), 1);
     }
 
     #[test]
@@ -6251,8 +6336,7 @@ mod tests {
             .load_issuer()
             .expect("load store B after the plant");
         assert_eq!(
-            loaded.accepted_previous_issuer_keys[0].kill_date,
-            honest_kill,
+            loaded.accepted_previous_issuer_keys[0].kill_date, honest_kill,
             "load_issuer must overlay the signed accepted previous-key kill_date"
         );
         let still_planted: serde_json::Value = serde_json::from_str(
@@ -6408,7 +6492,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn verify_does_not_treat_a_planted_extra_accepted_previous_issuer_key_as_accept() {
         let (_first_directory, first) = laboratory_kernel();
@@ -6482,10 +6565,10 @@ mod tests {
             .and_then(|value| value.as_array())
             .expect("planted accepted_previous_issuer_keys must remain on disk");
         assert!(
-            on_disk.iter().any(|value| value
-                .get("public_key_hex")
-                .and_then(|key| key.as_str())
-                == Some(old_public_key.as_str())),
+            on_disk.iter().any(
+                |value| value.get("public_key_hex").and_then(|key| key.as_str())
+                    == Some(old_public_key.as_str())
+            ),
             "load_issuer must not write the file back"
         );
         let after_kill = start + Duration::seconds(61);
@@ -6524,7 +6607,6 @@ mod tests {
             "issuer.secret must stay on store A and must not be copied to store B"
         );
     }
-
 
     #[test]
     fn seal_export_is_refused_before_seal() {
@@ -6878,8 +6960,7 @@ mod tests {
             .load_issuer()
             .expect("load store B after the plant");
         assert_eq!(
-            loaded.accepted_sealed_issuer_keys[0].kill_date,
-            honest_kill,
+            loaded.accepted_sealed_issuer_keys[0].kill_date, honest_kill,
             "load_issuer must overlay the signed accepted seal kill_date"
         );
         let still_planted: serde_json::Value = serde_json::from_str(
@@ -7114,10 +7195,10 @@ mod tests {
             .and_then(|value| value.as_array())
             .expect("planted accepted_sealed_issuer_keys must remain on disk");
         assert!(
-            on_disk.iter().any(|value| value
-                .get("public_key_hex")
-                .and_then(|key| key.as_str())
-                == Some(issuer_public_key.as_str())),
+            on_disk.iter().any(
+                |value| value.get("public_key_hex").and_then(|key| key.as_str())
+                    == Some(issuer_public_key.as_str())
+            ),
             "load_issuer must not write the file back"
         );
         assert!(
@@ -7380,8 +7461,7 @@ mod tests {
         let planted_kill = start + Duration::seconds(3600);
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         let on_disk_honest = planted
             .get("previous_issuer_keys")
             .and_then(|value| value.get(0))
@@ -7407,8 +7487,7 @@ mod tests {
             .load_issuer()
             .expect("load the issuer after the plant");
         assert_eq!(
-            loaded.previous_issuer_keys[0].kill_date,
-            honest_kill,
+            loaded.previous_issuer_keys[0].kill_date, honest_kill,
             "load_issuer must overlay the signed previous-key kill_date"
         );
         let still_planted: serde_json::Value = serde_json::from_str(
@@ -7489,8 +7568,7 @@ mod tests {
         let honest_kill = start + Duration::seconds(60);
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         let on_disk_list = planted
             .get("previous_issuer_keys")
             .and_then(|value| value.as_array())
@@ -9090,8 +9168,7 @@ mod tests {
             .expect("seal 60 seconds must succeed");
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         assert!(
             planted
                 .get("kill_date")
@@ -9147,10 +9224,9 @@ mod tests {
             .load_issuer()
             .expect("load the overlaid issuer for save refuse");
         cleared.kill_date = None;
-        let save_error = kernel
-            .store()
-            .save_issuer(&cleared)
-            .expect_err("save_issuer must refuse a persist that clears kill_date after issuer_seal");
+        let save_error = kernel.store().save_issuer(&cleared).expect_err(
+            "save_issuer must refuse a persist that clears kill_date after issuer_seal",
+        );
         assert_issuer_seal_persist_postpone_refused(&save_error);
     }
 
@@ -9167,8 +9243,7 @@ mod tests {
         let planted_kill = start + Duration::seconds(3600);
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         let on_disk_honest = planted
             .get("kill_date")
             .and_then(|value| value.as_str())
@@ -9235,12 +9310,9 @@ mod tests {
             .load_issuer()
             .expect("load the overlaid issuer for save refuse");
         postponed.kill_date = Some(planted_kill);
-        let save_error = kernel
-            .store()
-            .save_issuer(&postponed)
-            .expect_err(
-                "save_issuer must refuse a persist that postpones past the signed kill_date",
-            );
+        let save_error = kernel.store().save_issuer(&postponed).expect_err(
+            "save_issuer must refuse a persist that postpones past the signed kill_date",
+        );
         assert_issuer_seal_persist_postpone_refused(&save_error);
     }
 
@@ -9475,8 +9547,7 @@ mod tests {
             .expect("raise verify_threshold_n to 2");
         let issuer_path = second.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         assert_eq!(
             planted
                 .get("verify_threshold_n")
@@ -9509,11 +9580,9 @@ mod tests {
             Some(1),
             "load_issuer must not write the file back"
         );
-        let error = second
-            .accept_act_bundle(&bundle_directory)
-            .expect_err(
-                "a one-signature bundle must refuse when the signed verify_threshold_n is 2",
-            );
+        let error = second.accept_act_bundle(&bundle_directory).expect_err(
+            "a one-signature bundle must refuse when the signed verify_threshold_n is 2",
+        );
         let text = error.to_string();
         assert!(
             text.contains("one signature") || text.contains("verify_threshold_n"),
@@ -10922,6 +10991,81 @@ mod tests {
                 .contains("already spent"),
             "store B must name the spent nonce refuse: {:?}",
             replay.reason
+        );
+    }
+
+    #[test]
+    fn a_spent_verifier_challenge_stays_until_expiry_then_is_evicted() {
+        let (_first_directory, first, _second_directory, second, instance, presentation) =
+            store_b_with_verified_present();
+        let start = Utc::now();
+        second.set_now_for_test(start);
+        let (proof, nonce) = verifier_holder_signature(&first, &instance, &second);
+        assert_eq!(second.verifier_challenge_count(), 1);
+        let allowed = second
+            .decide_tool_action_after_verified_wimse(
+                &presentation,
+                &presentation.intent,
+                &presentation.audience,
+                Some(&proof),
+                Some(&nonce),
+                Some("autonomous"),
+            )
+            .expect("an honest holder signature must return a decision");
+        assert_eq!(allowed.result, "allowed");
+        assert_eq!(
+            second.verifier_challenge_count(),
+            1,
+            "a spent verifier challenge must stay until expiry so replay names already spent"
+        );
+        let replay = second
+            .decide_tool_action_after_verified_wimse(
+                &presentation,
+                &presentation.intent,
+                &presentation.audience,
+                Some(&proof),
+                Some(&nonce),
+                Some("autonomous"),
+            )
+            .expect("a spent verifier nonce must return a decision");
+        assert_eq!(replay.result, "refused");
+        assert!(
+            replay
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("already spent"),
+            "replay before expiry must still name already spent: {:?}",
+            replay.reason
+        );
+        second.set_now_for_test(start + Duration::seconds(CHALLENGE_WINDOW_SECONDS as i64 + 1));
+        second
+            .issue_verifier_challenge()
+            .expect("issue after expiry must sweep spent slots");
+        assert_eq!(
+            second.verifier_challenge_count(),
+            1,
+            "spent-and-expired verifier challenges must be evicted on the next issue"
+        );
+        let expired_replay = second
+            .decide_tool_action_after_verified_wimse(
+                &presentation,
+                &presentation.intent,
+                &presentation.audience,
+                Some(&proof),
+                Some(&nonce),
+                Some("autonomous"),
+            )
+            .expect("an expired spent nonce must return a decision");
+        assert_eq!(expired_replay.result, "refused");
+        assert!(
+            expired_replay
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("not present"),
+            "after eviction the spent nonce must not linger: {:?}",
+            expired_replay.reason
         );
     }
 
@@ -13033,8 +13177,7 @@ mod tests {
         let attacker_public = attacker.public_key_hexadecimal.clone();
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         let mut keys = planted
             .get("public_keys")
             .and_then(|value| value.as_array())
@@ -13114,8 +13257,7 @@ mod tests {
         let attacker_public = attacker.public_key_hexadecimal.clone();
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         let mut keys = planted
             .get("public_keys")
             .and_then(|value| value.as_array())
@@ -13175,8 +13317,7 @@ mod tests {
         let attacker_public = attacker.public_key_hexadecimal.clone();
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         planted["current_public_key"] = serde_json::Value::String(attacker_public.clone());
         std::fs::write(
             &issuer_path,
@@ -13226,9 +13367,9 @@ mod tests {
                 || text.contains("unknown issuer key"),
             "unexpected planted-current receipt error: {foreign_error}"
         );
-        kernel
-            .verify_decision_receipt(&receipt)
-            .expect("an honest receipt must still verify after overlaying planted current_public_key");
+        kernel.verify_decision_receipt(&receipt).expect(
+            "an honest receipt must still verify after overlaying planted current_public_key",
+        );
     }
 
     #[test]
@@ -13243,8 +13384,7 @@ mod tests {
         let attacker_public = attacker.public_key_hexadecimal.clone();
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         planted["current_public_key"] = serde_json::Value::String(attacker_public.clone());
         let mut keys = planted
             .get("public_keys")
@@ -15097,7 +15237,6 @@ mod tests {
         assert_eq!(issuer.threshold_n, 1);
     }
 
-
     #[test]
     fn add_issuer_member_without_an_outside_path_is_refused() {
         let (directory, kernel) = laboratory_kernel();
@@ -15143,7 +15282,10 @@ mod tests {
     fn adding_a_second_member_then_setting_threshold_two_succeeds() {
         let (_directory, kernel) = laboratory_kernel();
         let (_custody, _outside) = add_outside_member_two(&kernel);
-        let issuer = kernel.store().load_issuer().expect("load the issuer after member two");
+        let issuer = kernel
+            .store()
+            .load_issuer()
+            .expect("load the issuer after member two");
         assert!(issuer.signing_member_count() >= 2);
         let issuer = kernel
             .set_issuer_threshold(2)
@@ -15155,7 +15297,10 @@ mod tests {
     fn mint_and_birth_refuse_when_only_one_secret_is_present_and_threshold_is_two() {
         let (directory, kernel) = laboratory_kernel();
         let (_custody, outside) = add_outside_member_two(&kernel);
-        let issuer = kernel.store().load_issuer().expect("load the issuer after member two");
+        let issuer = kernel
+            .store()
+            .load_issuer()
+            .expect("load the issuer after member two");
         kernel.set_issuer_threshold(2).expect("set n=2");
         let extra = issuer
             .trusted_signing_member_public_keys()
@@ -15163,8 +15308,7 @@ mod tests {
             .find(|key| key != &issuer.current_public_key_hex())
             .expect("the additional member public key");
         let agent_type = laboratory_agent_type(&kernel, "payments", 2);
-        std::fs::remove_file(&outside)
-            .expect("remove the additional member secret");
+        std::fs::remove_file(&outside).expect("remove the additional member secret");
         let _ = extra;
         let error = kernel.mint_capability(
             &{
@@ -15208,8 +15352,7 @@ mod tests {
         kernel.set_issuer_threshold(2).expect("set n=2");
         let issuer_path = kernel.store().issuer_path();
         let raw = std::fs::read_to_string(&issuer_path).expect("read issuer.json");
-        let mut planted: serde_json::Value =
-            serde_json::from_str(&raw).expect("parse issuer.json");
+        let mut planted: serde_json::Value = serde_json::from_str(&raw).expect("parse issuer.json");
         assert_eq!(
             planted.get("threshold_n").and_then(|value| value.as_u64()),
             Some(2),
@@ -15338,13 +15481,12 @@ mod tests {
             .read_log()
             .expect("read the issuance log after n=3");
         assert!(
-            log.iter()
-                .any(|event| event.operation == "issuer_threshold"
-                    && event
-                        .note
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("threshold_n to 3")),
+            log.iter().any(|event| event.operation == "issuer_threshold"
+                && event
+                    .note
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("threshold_n to 3")),
             "an honest n=3 raise must append a signed issuer_threshold line"
         );
     }
@@ -16277,7 +16419,10 @@ mod tests {
         let dest_root = dest_directory.path().join("restored");
         let restored = Kernel::restore_from_backup(&backup, &dest_root)
             .expect("restore onto an empty issuing store");
-        let source_issuer = kernel.store().load_issuer().expect("load the source issuer");
+        let source_issuer = kernel
+            .store()
+            .load_issuer()
+            .expect("load the source issuer");
         let restored_issuer = restored
             .store()
             .load_issuer()
@@ -16354,10 +16499,7 @@ mod tests {
                     .starts_with("issuer-member-")
             })
             .collect();
-        assert!(
-            stray_dest.is_empty(),
-            "restore must not install member two"
-        );
+        assert!(stray_dest.is_empty(), "restore must not install member two");
         let error = restored
             .birth_write(
                 &agent_type.id,
@@ -16872,7 +17014,11 @@ mod tests {
             .store()
             .load_issuer()
             .expect("load restored issuer at n=3");
-        assert_eq!(issuer.threshold_n.max(1), 3, "restored threshold_n must stay 3");
+        assert_eq!(
+            issuer.threshold_n.max(1),
+            3,
+            "restored threshold_n must stay 3"
+        );
         assert!(
             issuer.signing_member_count() >= 3,
             "restored issuer must still list three member public keys"
@@ -16946,5 +17092,4 @@ mod tests {
         let _keep_three = three_custody;
         let _keep_nonce = source_nonce;
     }
-
 }

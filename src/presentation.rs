@@ -138,6 +138,8 @@ impl Presentation {
 }
 
 /// Refuse empty or missing presentation fields after the JSON parses.
+/// Verification also refuses `|` and `,` in concatenated fields so a crafted
+/// JSON document cannot shift the signed concatenation.
 pub fn require_presentation_fields(presentation: &Presentation) -> Result<()> {
     for (field_name, value) in [
         ("instance_id", presentation.instance_id.as_str()),
@@ -159,10 +161,44 @@ pub fn require_presentation_fields(presentation: &Presentation) -> Result<()> {
             )));
         }
     }
+    for (field_name, value) in [
+        ("instance_id", presentation.instance_id.as_str()),
+        ("agent_type_id", presentation.agent_type_id.as_str()),
+        ("capability_id", presentation.capability_id.as_str()),
+        ("on_behalf_of", presentation.on_behalf_of.as_str()),
+        ("intent", presentation.intent.as_str()),
+        ("audience", presentation.audience.as_str()),
+        ("holder_public_key", presentation.holder_public_key.as_str()),
+        (
+            "issuer_public_key_hex",
+            presentation.issuer_public_key_hex.as_str(),
+        ),
+        (
+            "laboratory_envelope_public_key_hex",
+            presentation.laboratory_envelope_public_key_hex.as_str(),
+        ),
+    ] {
+        require_delimiter_safe_field(field_name, value)?;
+    }
+    for ancestor_id in &presentation.ancestor_instance_ids {
+        require_delimiter_safe_field("ancestor_instance_ids", ancestor_id)?;
+    }
+    for ancestor_id in &presentation.ancestor_capability_ids {
+        require_delimiter_safe_field("ancestor_capability_ids", ancestor_id)?;
+    }
     if presentation.expires_at <= presentation.presented_at {
         return Err(Error::denied(
             "The presentation window is empty. expires_at must be after presented_at. The check fails closed.",
         ));
+    }
+    Ok(())
+}
+
+fn require_delimiter_safe_field(field_name: &str, value: &str) -> Result<()> {
+    if value.contains('|') || value.contains(',') {
+        return Err(Error::denied(format!(
+            "The presentation {field_name} contains a concatenation delimiter. Pipe and comma are refused at verify. The check fails closed."
+        )));
     }
     Ok(())
 }
@@ -470,6 +506,59 @@ mod tests {
         assert_eq!(
             with_ancestors,
             "prometheus-presentation|instance-child|agent-type-one|capability-child|autonomous|read|payments|holder-public-key|issuer-public-key|2026-08-19T07:51:00Z|2026-08-19T07:52:00Z|laboratory_envelope_public_key_hex|envelope-public-key|ancestor_instance_ids|instance-parent|ancestor_capability_ids|capability-parent"
+        );
+    }
+
+    fn fixture_presentation() -> Presentation {
+        let presented_at = fixture_time();
+        Presentation {
+            instance_id: "instance-one".to_string(),
+            agent_type_id: "agent-type-one".to_string(),
+            capability_id: "capability-one".to_string(),
+            ancestor_instance_ids: Vec::new(),
+            ancestor_capability_ids: Vec::new(),
+            on_behalf_of: "autonomous".to_string(),
+            intent: "read".to_string(),
+            audience: "payments".to_string(),
+            holder_public_key: "ab".repeat(32),
+            issuer_public_key_hex: "cd".repeat(32),
+            laboratory_envelope_public_key_hex: String::new(),
+            presented_at,
+            expires_at: presented_at + chrono::Duration::seconds(60),
+            signature_hex: "ee".repeat(32),
+            issuer_signatures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_pipe_in_a_presentation_field_fails_closed_at_verify() {
+        let mut presentation = fixture_presentation();
+        presentation.intent = "read|write".to_string();
+        let error = require_presentation_fields(&presentation)
+            .expect_err("a pipe in intent must fail closed at verify");
+        assert!(
+            error.to_string().contains("delimiter"),
+            "unexpected pipe-delimiter error: {error}"
+        );
+        let json = r#"{"instance_id":"i","agent_type_id":"a","capability_id":"c","on_behalf_of":"autonomous","intent":"read|write","audience":"payments","holder_public_key":"aa","issuer_public_key_hex":"bb","presented_at":"2026-08-19T07:51:00Z","expires_at":"2026-08-19T07:52:00Z","signature_hex":"cc"}"#;
+        let parse_error = parse_presentation_json(json)
+            .expect_err("crafted JSON with a pipe in intent must fail closed");
+        assert!(
+            parse_error.to_string().contains("delimiter"),
+            "unexpected crafted-JSON pipe error: {parse_error}"
+        );
+    }
+
+    #[test]
+    fn a_comma_in_an_ancestor_identifier_fails_closed_at_verify() {
+        let mut presentation = fixture_presentation();
+        presentation.ancestor_instance_ids = vec!["parent,extra".to_string()];
+        presentation.ancestor_capability_ids = vec!["capability-parent".to_string()];
+        let error = require_presentation_fields(&presentation)
+            .expect_err("a comma in an ancestor identifier must fail closed at verify");
+        assert!(
+            error.to_string().contains("delimiter"),
+            "unexpected comma-delimiter error: {error}"
         );
     }
 }
