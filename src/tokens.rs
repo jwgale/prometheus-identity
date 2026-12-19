@@ -194,6 +194,53 @@ pub fn decision_receipt_message(
     message
 }
 
+/// Refuse `|` in pipe-joined receipt fields and `,` in ancestor identifiers.
+/// `reason` can echo caller-supplied intent or audience; a delimiter there
+/// would let two receipts share one signed message. issuance_log_line is
+/// opaque JSON and is not checked here.
+pub fn require_unambiguous_decision_receipt_fields(
+    instance_id: &str,
+    capability_id: &str,
+    intent: &str,
+    audience: &str,
+    on_behalf_of: &str,
+    result: &str,
+    reason: &str,
+    challenge_nonce: &str,
+    ancestor_instance_ids: &[String],
+    ancestor_capability_ids: &[String],
+) -> Result<()> {
+    for (field_name, value) in [
+        ("instance_id", instance_id),
+        ("capability_id", capability_id),
+        ("intent", intent),
+        ("audience", audience),
+        ("on_behalf_of", on_behalf_of),
+        ("result", result),
+        ("reason", reason),
+        ("challenge_nonce", challenge_nonce),
+    ] {
+        if value.contains('|') {
+            return Err(Error::denied(format!(
+                "The decision receipt {field_name} contains a concatenation delimiter. Pipe is refused at sign and verify. The check fails closed."
+            )));
+        }
+    }
+    for (field_name, identifiers) in [
+        ("ancestor_instance_ids", ancestor_instance_ids),
+        ("ancestor_capability_ids", ancestor_capability_ids),
+    ] {
+        for identifier in identifiers {
+            if identifier.contains('|') || identifier.contains(',') {
+                return Err(Error::denied(format!(
+                    "The decision receipt {field_name} contains a concatenation delimiter. Pipe and comma are refused at sign and verify. The check fails closed."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Sign a decision receipt with the issuer Module-Lattice secret.
 /// This is a laboratory Module-Lattice Digital Signature Algorithm signature.
 /// This is not a production FIPS module. The Biscuit envelope key must not be used here.
@@ -1002,6 +1049,27 @@ mod tests {
         assert_eq!(
             message,
             "prometheus-decision-receipt|instance-child|capability-child|read|payments|autonomous|allowed||nonce-one|2026-08-19T07:51:00Z|log-line|ancestor_instance_ids|instance-parent|ancestor_capability_ids|capability-parent"
+        );
+    }
+
+    #[test]
+    fn decision_receipt_fields_refuse_a_pipe_in_reason() {
+        let error = require_unambiguous_decision_receipt_fields(
+            "instance-one",
+            "capability-one",
+            "read",
+            "payments",
+            "autonomous",
+            "allowed",
+            "read|payments",
+            "nonce-one",
+            &[],
+            &[],
+        )
+        .expect_err("a pipe in reason must fail closed");
+        assert!(
+            error.to_string().contains("concatenation delimiter"),
+            "unexpected error: {error}"
         );
     }
 }

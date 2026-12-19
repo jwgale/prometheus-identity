@@ -261,7 +261,7 @@ fn check_only_root_json(mode: &HostMode) -> String {
 /// operator pin that is actually allowed. Export write verbs stay off the public document.
 /// Loopback stays 127.0.0.1 and may still name operator export pins.
 /// Operator pins stay in operator_pin_paths. They do not move into checks[].
-pub(crate) fn laboratory_well_known_check_document(mode: &HostMode) -> String {
+pub fn laboratory_well_known_check_document(mode: &HostMode) -> String {
     let public = mode.well_known_bind == LABORATORY_PUBLIC_CHECK_NAME;
     let operator_pin_paths = if public {
         serde_json::json!([
@@ -1181,6 +1181,7 @@ fn owner_from_birth_request(
     request: &BirthRequest,
 ) -> Result<String> {
     if let Some(owner) = trimmed_optional(request.owner.as_deref()) {
+        crate::kernel::require_safe_label_value(&owner, "owner")?;
         return Ok(owner);
     }
     let agent_type = kernel.store().load_agent_type(agent_type_id)?;
@@ -1189,6 +1190,7 @@ fn owner_from_birth_request(
             "The birth path requires owner. The check fails closed.",
         ));
     }
+    crate::kernel::require_safe_label_value(&agent_type.owner, "owner")?;
     Ok(agent_type.owner)
 }
 
@@ -2919,6 +2921,11 @@ pub fn prepare_host_store(kernel: &Kernel, mode: &HostMode) -> Result<()> {
     }
     let _issuer = kernel.store().load_issuer()?;
     if !mode.check_only {
+        if !kernel.store().secret_path().exists() {
+            return Err(Error::denied(
+                "An issuing store requires issuer.secret. A missing or deleted issuer secret fails closed. Check-only verifier stores may omit issuer.secret. The check fails closed.",
+            ));
+        }
         kernel.require_issuer_not_sealed()?;
     }
     Ok(())
@@ -7362,6 +7369,61 @@ mod tests {
         std::fs::remove_file(kernel.store().secret_path()).expect("remove issuer.secret");
         super::prepare_host_store(&kernel, &super::HostMode::check_only_loopback())
             .expect("a check-only host must start without issuer.secret");
+        let issuing = super::prepare_host_store(&kernel, &super::HostMode::issuing_loopback())
+            .expect_err("an issuing host must fail closed without issuer.secret");
+        assert!(
+            issuing.to_string().contains("issuer.secret"),
+            "the issuing refuse must name issuer.secret: {issuing}"
+        );
+    }
+
+    #[test]
+    fn owner_from_birth_request_refuses_an_unsafe_owner_label() {
+        let (_directory, kernel) = laboratory_verifier_kernel();
+        let agent_type = kernel
+            .add_agent_type(
+                "laboratory".to_string(),
+                vec!["read".to_string()],
+                "payments".to_string(),
+                1,
+                crate::issuer_crypto::LABORATORY_ISSUER_CRYPTO_PROFILE.to_string(),
+                3600,
+            )
+            .expect("add an agent type");
+        let request = super::BirthRequest {
+            agent_type_id: agent_type.id.clone(),
+            owner: Some("admin laboratory".to_string()),
+            intent: "read".to_string(),
+            audience: None,
+            destination: None,
+            on_behalf_of: None,
+            site: None,
+            region: None,
+            runtime: None,
+            member_secret_path: None,
+        };
+        let error = super::owner_from_birth_request(&kernel, &agent_type.id, &request)
+            .expect_err("a birth-request owner with a space must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("letters, digits, underscore, hyphen, slash, and period"),
+            "unexpected birth-request owner error: {error}"
+        );
+    }
+
+    #[test]
+    fn an_issuing_host_fails_closed_when_issuer_secret_is_missing() {
+        let (_directory, kernel) = laboratory_verifier_kernel();
+        std::fs::remove_file(kernel.store().secret_path()).expect("delete issuer.secret");
+        let error = super::prepare_host_store(&kernel, &super::HostMode::issuing_loopback())
+            .expect_err("an issuing store must fail closed without issuer.secret");
+        assert!(
+            error.to_string().contains("issuer.secret"),
+            "unexpected issuing error: {error}"
+        );
+        super::prepare_host_store(&kernel, &super::HostMode::check_only_loopback())
+            .expect("a check-only verifier store must still start without issuer.secret");
     }
 
     #[test]

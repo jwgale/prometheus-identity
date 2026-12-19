@@ -3,13 +3,13 @@
 Networked identity plane, post-quantum posture, and a verified core.
 
 - **Status:** proposal for Jason Gale's review. This is not a lock and it does not reverse anything in `SOURCE-OF-TRUTH.md`. Where the plan needs a lock changed, section 8 names the lock and proposes wording.
-- **Code baseline:** `main` at `3a9c2a4` (PR #1, "Harden secret files, HTTP reads, challenges, SVID, WIMSE, and present verify"). All 593 tests pass with `cargo +1.85.0 test`.
+- **Code baseline:** `main` at `2c7d7ff` (PR #3, Phase 0a F1–F3). All 604 tests pass with `cargo +1.85.0 test`. Prior documentation baseline was `3a9c2a4` / 593 tests (PR #1).
 - **Companion:** [`WORKSPACE-CONTRACTS.md`](WORKSPACE-CONTRACTS.md) holds the crate split, the frozen interfaces, and the multi-agent roadmap.
 - **Inputs:** this repository, and Research's brief `PROMETHEUS-PQ-BRIEF-2026-12-18.md` (cited as "the brief"). Facts the brief verified are attributed to it. Items the brief marked unverified stay marked unverified (section 7.9).
 
 Conventions:
 
-- Code references name the file and the function or type as of `3a9c2a4`. Line numbers appear only where they help.
+- Code references name the file and the function or type as of `2c7d7ff` unless a finding is explicitly dated to `3a9c2a4`. Line numbers appear only where they help.
 - Names this plan introduces (crates, traits, endpoints, fields) are marked *proposed* and defined in `WORKSPACE-CONTRACTS.md`.
 - Product names follow `NAMING.md`: Create Agent Principal is `birth_write`, Assertion Act is `present_capability`, Decommission is `kill_instance` or `kill_capability`, and Check is `check_tool_action`.
 
@@ -63,7 +63,7 @@ Section 2.3 reports three invariant violations on `main`, each reproduced with a
 | Lattice identity root with k-of-n issuance | `issuer_crypto.rs`, `threshold.rs` | Standing store is n = 2 with member two outside the data directory. The lab also ran n = 3. |
 | Issuing, check-only, and public check-only roles | `host.rs` `HostMode`, `check_only_path_allowed`, `laboratory_well_known_check_document` | The runtime learns check paths from `GET /.well-known/prometheus-check` (`runtime_check.rs`). |
 | Restore of the same issuer | `store.rs` `export_issuer_backup`, `restore_issuer_backup`; `kernel.rs` `restore_diagnostics` | Implements "one kernel, restorable". |
-| Test and CI baseline | 593 tests: `kernel.rs` 278, `host.rs` 163, `runtime_check.rs` 58, `svid.rs` 19, `wimse.rs` 12, `tokens.rs` 11, others 52 | `.github/workflows/ci.yml` runs `cargo fmt --check` and `cargo test --locked` on unpinned stable. |
+| Test and CI baseline | 604 tests at `2c7d7ff` (PR #3). Live count is `tests/BASELINE_TEST_COUNT` and may only rise. | `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo check --workspace --locked`, and `cargo test --workspace --locked` on Rust `1.85.0` and `stable`. `rust-toolchain.toml` pins `1.85.0`. |
 
 ### 2.2 The code is already event-sourced
 
@@ -82,7 +82,7 @@ In practice the issuance log is the source of truth and the five record director
 
 ### 2.3 Three findings on `main`
 
-Each was reproduced against `3a9c2a4` with a throwaway test in a scratch copy outside this repository. None of that code is in this PR, which is documentation only. Step-by-step reproduction details went to Jason directly rather than into a public document.
+Each was reproduced against `3a9c2a4` with a throwaway test in a scratch copy outside this repository. Decision **D1** and **Phase 0a** landed in PR #3 at `2c7d7ff` (604 tests). Wave 0 closes the remaining post-merge audit gaps (unsigned threshold-floor DoS, missing `issuer.secret` replay fallback, decision-receipt delimiter, write-side safe-label). Step-by-step reproduction details of the original findings went to Jason directly rather than into a public document.
 
 **F1. The trusted key set and the threshold are read from the log being verified.**
 
@@ -632,7 +632,7 @@ Checks before rollout, none of which this plan performed:
 
 ### 7.8 Crate plan
 
-Versions are from the brief unless marked otherwise. Current pins come from `Cargo.toml` and `Cargo.lock` at `3a9c2a4`.
+Versions are from the brief unless marked otherwise. Current pins come from `Cargo.toml` and `Cargo.lock` at `2c7d7ff`.
 
 | Crate | Today | Target | Notes |
 |---|---|---|---|
@@ -783,7 +783,7 @@ Each scenario is a test that must end in refusal. The harness runs separate proc
 
 | ID | Decision | Recommendation |
 |---|---|---|
-| D1 | Fix F1, F2, and F3 in a small code PR before the workspace split | Yes. Each fix is local, and the fixed code becomes the core logic. |
+| D1 | Fix F1, F2, and F3 in a small code PR before the workspace split | **Done.** Phase 0a merged as PR #3 at `2c7d7ff` (604 tests). Remaining post-merge gaps close in Wave 0. |
 | D2 | Approve the lock amendments in section 8 | Approve all three wordings: verifier and feed binding behind post-quantum TLS; pull feed; Sanctum consumes the SDK. |
 | D3 | Staleness defaults | `S_max` of 30 s at vaults and 5 min at the public check host; heartbeat every 10 s. |
 | D4 | Tier 0 parameter set | `SLH-DSA-SHA2-192s`, for Level 3 parity with ML-DSA-65. `128s` if manifest size matters more. |

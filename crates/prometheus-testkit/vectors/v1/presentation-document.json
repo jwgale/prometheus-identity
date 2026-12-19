@@ -1,0 +1,14 @@
+{
+  "instance_id": "01instance0000000000000000",
+  "agent_type_id": "01agenttype000000000000000",
+  "capability_id": "01capability00000000000000",
+  "on_behalf_of": "autonomous",
+  "intent": "read",
+  "audience": "payments",
+  "holder_public_key": "holder-public",
+  "issuer_public_key_hex": "issuer-public",
+  "laboratory_envelope_public_key_hex": "envelope-public",
+  "presented_at": "2026-08-19T07:51:00Z",
+  "expires_at": "2026-08-19T07:52:00Z",
+  "signature_hex": "sig"
+}

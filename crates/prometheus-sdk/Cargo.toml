@@ -1,0 +1,17 @@
+[package]
+name = "prometheus-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Agent runtime client, holder signing, and later VaultGuard for proxy vaults."
+
+[dependencies]
+prometheus-core.workspace = true
+prometheus-crypto.workspace = true
+prometheus-wire.workspace = true
+prometheus-wraps.workspace = true
+prometheus-capability.workspace = true
+prometheus-verifier.workspace = true

@@ -1,0 +1,1 @@
+prometheus-issuance-log-line|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|issuer-public

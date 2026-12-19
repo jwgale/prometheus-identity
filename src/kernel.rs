@@ -811,6 +811,7 @@ impl Kernel {
                 "The crypto_profile value must not be empty. A later issuer may use a different profile, including a non-classical profile.",
             ));
         }
+        self.require_safe_label(&owner, "owner")?;
         self.require_safe_label(&authorization_limit, "authorization limit")?;
         for intent in &allowed_intents {
             self.require_safe_label(intent, "intent")?;
@@ -1765,6 +1766,18 @@ impl Kernel {
                 "The receipt is missing an issuance-log line. A signature alone is not enough. The check fails closed.",
             ));
         }
+        tokens::require_unambiguous_decision_receipt_fields(
+            &receipt.instance_id,
+            &receipt.capability_id,
+            &receipt.intent,
+            &receipt.audience,
+            &receipt.on_behalf_of,
+            &receipt.result,
+            receipt.reason.as_deref().unwrap_or(""),
+            receipt.challenge_nonce.as_deref().unwrap_or(""),
+            &receipt.ancestor_instance_ids,
+            &receipt.ancestor_capability_ids,
+        )?;
         let issuer = self.store.load_issuer()?;
         let now = self.now();
         let accepted_issuer_public_keys = issuer.accepted_issuer_public_keys_for_verify_at(now);
@@ -1908,6 +1921,18 @@ impl Kernel {
             signature: String::new(),
             issuer_signatures: Vec::new(),
         };
+        tokens::require_unambiguous_decision_receipt_fields(
+            &receipt.instance_id,
+            &receipt.capability_id,
+            &receipt.intent,
+            &receipt.audience,
+            &receipt.on_behalf_of,
+            &receipt.result,
+            receipt.reason.as_deref().unwrap_or(""),
+            receipt.challenge_nonce.as_deref().unwrap_or(""),
+            &receipt.ancestor_instance_ids,
+            &receipt.ancestor_capability_ids,
+        )?;
         let message = receipt.canonical_message();
         let issuer = self.store.load_issuer()?;
         let members = self
@@ -2283,6 +2308,7 @@ impl Kernel {
         parent_instance_id: Option<String>,
         not_after: Option<DateTime<Utc>>,
     ) -> Result<Instance> {
+        self.require_safe_label(&owner, "owner")?;
         let born = self.now();
         let mut expires = born + Duration::seconds(agent_type.lifetime_seconds as i64);
         if let Some(not_after) = not_after {
@@ -2342,6 +2368,7 @@ impl Kernel {
         }
         let on_behalf_of = on_behalf_of.unwrap_or_else(|| "autonomous".to_string());
         self.require_safe_label(&on_behalf_of, "on_behalf_of")?;
+        self.require_safe_label(attenuated_by, "attenuated_by")?;
         let capability_id = new_identifier();
         let root = tokens::keypair_from_private_hexadecimal(&self.store.load_biscuit_secret()?)?;
         let expires_system_time: std::time::SystemTime = expires.into();
@@ -2759,20 +2786,7 @@ impl Kernel {
     }
 
     fn require_safe_label(&self, value: &str, field_name: &str) -> Result<()> {
-        if value.is_empty() {
-            return Err(Error::kernel(format!(
-                "The {field_name} value must not be empty."
-            )));
-        }
-        let allowed = value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '/' | '.')
-        });
-        if !allowed {
-            return Err(Error::kernel(format!(
-                "The {field_name} value may contain only letters, digits, underscore, hyphen, slash, and period."
-            )));
-        }
-        Ok(())
+        require_safe_label_value(value, field_name)
     }
 
     fn issuance_log_threshold_n(&self) -> u32 {
@@ -4568,6 +4582,36 @@ fn require_child_capability_expiry_not_after_parent(
     Ok(())
 }
 
+/// Non-empty ASCII over [A-Za-z0-9_./-]. Every free-text field that enters a
+/// v1 signed concatenation at write must satisfy this, including Instance.owner,
+/// AgentType.owner, and Chain.attenuated_by. Verify still refuses only `|`
+/// so standing records whose owners contain spaces are not stranded.
+/// A `|` at write uses the same signed-field-separator wording as
+/// `records::require_unambiguous_*` so existing tests keep matching.
+pub(crate) fn require_safe_label_value(value: &str, field_name: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::kernel(format!(
+            "The {field_name} value must not be empty."
+        )));
+    }
+    if value.contains('|') {
+        return Err(Error::denied(format!(
+            "The {field_name} contains the signed field separator |. \
+             A separator inside a field lets two different records share one signed message. \
+             The record is refused. The check fails closed."
+        )));
+    }
+    let allowed = value.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '/' | '.')
+    });
+    if !allowed {
+        return Err(Error::kernel(format!(
+            "The {field_name} value may contain only letters, digits, underscore, hyphen, slash, and period."
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5120,6 +5164,181 @@ mod tests {
             .unwrap()
             .iter()
             .all(|event| event.operation != "spawn"));
+    }
+
+    #[test]
+    fn spawn_is_refused_once_the_parent_instance_has_expired_before_the_parent_capability() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (mut parent, capability) = laboratory_capability(&kernel);
+        parent.expires = parent.born + Duration::seconds(10);
+        kernel
+            .store()
+            .save_instance(&parent)
+            .expect("shorten the parent instance expiry while the capability still lives");
+        kernel.set_now_for_test(parent.expires + Duration::seconds(1));
+        assert!(
+            kernel.now() < capability.expires,
+            "the parent capability must still be live so this is an instance-expiry refuse"
+        );
+        let parent_nonce = fresh_challenge(&kernel, &parent);
+        let error = kernel
+            .spawn_child(
+                &parent.id,
+                &capability.id,
+                "child".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments/prod",
+                None,
+                Some(&holder_proof(&kernel, &parent)),
+                Some(&parent_nonce),
+            )
+            .expect_err("a spawn after the parent instance expires must fail");
+        assert!(
+            error.to_string().contains("instance has expired"),
+            "unexpected spawn error: {error}"
+        );
+        assert!(kernel
+            .store()
+            .read_log()
+            .unwrap()
+            .iter()
+            .all(|event| event.operation != "spawn"));
+    }
+
+    #[test]
+    fn spawn_is_refused_when_the_child_would_expire_exactly_at_birth() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (mut parent, capability) = laboratory_capability(&kernel);
+        kernel.set_now_for_test(parent.born + Duration::seconds(60));
+        parent.expires = kernel.now();
+        kernel
+            .store()
+            .save_instance(&parent)
+            .expect("set the parent instance expiry equal to now");
+        assert!(
+            kernel.now() < capability.expires,
+            "the parent capability must still be live so this is an at-birth expiry refuse"
+        );
+        let parent_nonce = fresh_challenge(&kernel, &parent);
+        let error = kernel
+            .spawn_child(
+                &parent.id,
+                &capability.id,
+                "child".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments/prod",
+                None,
+                Some(&holder_proof(&kernel, &parent)),
+                Some(&parent_nonce),
+            )
+            .expect_err("a child whose expiry equals birth must fail");
+        assert!(
+            error.to_string().contains("would expire at birth"),
+            "unexpected spawn error: {error}"
+        );
+        assert!(kernel
+            .store()
+            .read_log()
+            .unwrap()
+            .iter()
+            .all(|event| event.operation != "spawn"));
+    }
+
+    #[test]
+    fn owner_and_attenuated_by_refuse_the_safe_label_alphabet_at_write() {
+        let (_directory, kernel) = laboratory_kernel();
+        let agent_type = laboratory_agent_type(&kernel, "payments", 3);
+        let error = kernel
+            .birth_instance(
+                &agent_type.id,
+                "admin laboratory".to_string(),
+                BTreeMap::new(),
+                None,
+            )
+            .expect_err("an owner with a space must be refused at write");
+        assert!(
+            error
+                .to_string()
+                .contains("letters, digits, underscore, hyphen, slash, and period"),
+            "unexpected birth error: {error}"
+        );
+        let error = kernel
+            .add_agent_type(
+                "lab owner".to_string(),
+                vec!["read".to_string()],
+                "payments".to_string(),
+                1,
+                crate::issuer_crypto::LABORATORY_ISSUER_CRYPTO_PROFILE.to_string(),
+                3600,
+            )
+            .expect_err("an agent type owner with a space must be refused at write");
+        assert!(
+            error
+                .to_string()
+                .contains("letters, digits, underscore, hyphen, slash, and period"),
+            "unexpected agent type error: {error}"
+        );
+        let error = require_safe_label_value("parent agent", "attenuated_by")
+            .expect_err("attenuated_by with a space must be refused at write");
+        assert!(
+            error
+                .to_string()
+                .contains("letters, digits, underscore, hyphen, slash, and period"),
+            "unexpected attenuated_by error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_decision_receipt_reason_cannot_shift_the_signed_concatenation() {
+        let (_directory, kernel) = laboratory_kernel();
+        let agent_type = laboratory_agent_type(&kernel, "internal", 2);
+        let birth = kernel
+            .birth_write(
+                &agent_type.id,
+                "laboratory".to_string(),
+                BTreeMap::new(),
+                "read",
+                "internal",
+                None,
+            )
+            .unwrap();
+        let allowed = kernel
+            .check_tool_action(
+                &birth.instance.id,
+                Some(&birth.capability.id),
+                "read",
+                "internal",
+                Some(&holder_proof(&kernel, &birth.instance)),
+                Some(&fresh_challenge(&kernel, &birth.instance)),
+                Some("autonomous"),
+            )
+            .unwrap();
+        let mut receipt = allowed
+            .receipt
+            .expect("an allowed check must return a signed receipt");
+        receipt.reason = Some("allowed|forged-intent".to_string());
+        let error = kernel
+            .verify_decision_receipt(&receipt)
+            .expect_err("a pipe in receipt reason must fail at verify");
+        assert!(
+            error.to_string().contains("concatenation delimiter"),
+            "unexpected receipt error: {error}"
+        );
+        let secret = kernel
+            .store()
+            .load_secret()
+            .expect("load the issuer secret");
+        receipt.signature = tokens::sign_decision_receipt(&secret, &receipt.canonical_message())
+            .expect("sign the delimiter-injected receipt");
+        let error = kernel
+            .verify_decision_receipt(&receipt)
+            .expect_err("a signed pipe in receipt reason must still fail at verify");
+        assert!(
+            error.to_string().contains("concatenation delimiter"),
+            "unexpected signed receipt error: {error}"
+        );
     }
 
     #[test]

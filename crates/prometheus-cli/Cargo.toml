@@ -1,0 +1,21 @@
+[package]
+name = "prometheus-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "The clap command tree (today's main.rs)."
+
+[dependencies]
+prometheus-core.workspace = true
+prometheus-crypto.workspace = true
+prometheus-wire.workspace = true
+prometheus-capability.workspace = true
+prometheus-wraps.workspace = true
+prometheus-store.workspace = true
+prometheus-verifier.workspace = true
+prometheus-kernel.workspace = true
+prometheus-sdk.workspace = true
+prometheus-net.workspace = true

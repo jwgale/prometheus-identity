@@ -1,0 +1,1 @@
+{"operation":"birth_write","timestamp":"2026-08-19T07:51:00Z","capability_id":"01capability00000000000000","instance_id":"01instance0000000000000000","intent":"read","audience":"payments","on_behalf_of":"autonomous","previous_line_hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","issuer_public_key_hex":"issuer-public"}

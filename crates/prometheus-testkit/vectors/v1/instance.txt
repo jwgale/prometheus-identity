@@ -1,0 +1,1 @@
+prometheus-instance|01instance0000000000000000|01agenttype000000000000000|laboratory|2026-08-19T07:51:00Z|2026-08-19T08:51:00Z|holder-public|live||issuer-public

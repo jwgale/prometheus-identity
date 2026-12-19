@@ -796,15 +796,26 @@ impl Store {
         Ok(())
     }
 
-    /// Highest signed issuance threshold_n on issuance.log.
-    /// Each line stores event.threshold_n. An empty log returns 1.
-    /// This function must not call load_issuer.
+    /// Highest issuance threshold_n on a verified issuance.log prefix.
+    /// Replay counts a line only when it chains, hashes, and carries enough
+    /// distinct trusted signatures. An unsigned appended line cannot raise
+    /// this floor. An empty log returns 1. This function must not call load_issuer.
     pub fn highest_log_threshold_n(&self) -> Result<u32> {
-        let mut highest = 1u32;
-        for event in self.read_log()? {
-            highest = highest.max(event.threshold_n.max(1));
+        let biscuit = self.biscuit_public_key_hex_from_issuer_file();
+        Ok(self.issuer_key_history(&biscuit)?.threshold_n.max(1))
+    }
+
+    /// Biscuit envelope public key from unsigned issuer.json. Missing is empty.
+    /// Used only so log replay can ignore the envelope key. This is not a trust
+    /// anchor. This function must not call load_issuer.
+    fn biscuit_public_key_hex_from_issuer_file(&self) -> String {
+        if !self.issuer_path().exists() {
+            return String::new();
         }
-        Ok(highest)
+        self.read_json::<Issuer>(&self.issuer_path())
+            .ok()
+            .map(|issuer| issuer.biscuit_public_key_hex)
+            .unwrap_or_default()
     }
 
     /// True when issuance.log already has a signed issuer_seal line.
@@ -996,35 +1007,13 @@ impl Store {
         Ok(dates)
     }
 
-    /// Highest signed verify_threshold_n on a signed issuer_verify_threshold note.
-    /// Walks read_log only. This function must not call load_issuer.
-    /// Each issuer_verify_threshold note stores n after "verify_threshold_n to ".
-    /// Unparseable notes are skipped. No parseable note returns 1.
+    /// Highest verify_threshold_n on a verified issuer_verify_threshold line.
+    /// Replay counts a line only when it chains, hashes, and carries enough
+    /// distinct trusted signatures. An unsigned appended note cannot raise
+    /// this floor. No counted note returns 1. This function must not call load_issuer.
     pub fn highest_log_verify_threshold_n(&self) -> Result<u32> {
-        const PREFIX: &str = "verify_threshold_n to ";
-        let mut highest = 1u32;
-        for event in self.read_log()? {
-            if event.operation != "issuer_verify_threshold" {
-                continue;
-            }
-            let Some(note) = event.note.as_deref() else {
-                continue;
-            };
-            let Some(start) = note.find(PREFIX) else {
-                continue;
-            };
-            let rest = &note[start + PREFIX.len()..];
-            let token = rest
-                .split_whitespace()
-                .next()
-                .unwrap_or(rest)
-                .trim_end_matches('.');
-            let Ok(parsed) = token.parse::<u32>() else {
-                continue;
-            };
-            highest = highest.max(parsed);
-        }
-        Ok(highest)
+        let biscuit = self.biscuit_public_key_hex_from_issuer_file();
+        Ok(self.issuer_key_history(&biscuit)?.verify_threshold_n.max(1))
     }
 
     /// Load issuer.json. If the unsigned file threshold_n is lower than the
@@ -1089,6 +1078,10 @@ impl Store {
     /// issuer.secret, set the in-memory current public key to the secret
     /// public key. Do not write the file. A planted current is not a live
     /// verify key.
+    /// When issuer.secret is missing, do not treat unsigned issuer.json
+    /// current_public_key as a live mint or replay anchor. Check-only
+    /// verifier stores pin trust through the accept list and may omit
+    /// issuer.secret. An issuing store that lost issuer.secret cannot mint.
     pub fn load_issuer(&self) -> Result<Issuer> {
         if !self.issuer_path().exists() {
             return Err(Error::kernel(
@@ -1096,7 +1089,8 @@ impl Store {
             ));
         }
         let mut issuer: Issuer = self.read_json(&self.issuer_path())?;
-        let log_n = self.highest_log_threshold_n()?;
+        let history = self.issuer_key_history(&issuer.biscuit_public_key_hex)?;
+        let log_n = history.threshold_n.max(1);
         if issuer.threshold_n < log_n {
             issuer.threshold_n = log_n;
         }
@@ -1123,19 +1117,20 @@ impl Store {
         // Log-vouched members and previous keys count as of the last counted line
         // while the issuer.secret key was current. A later line that rotates to a
         // key this store does not hold changes nothing here.
-        let history = self.issuer_key_history(&issuer.biscuit_public_key_hex)?;
-        let anchor = secret_public_key
-            .clone()
-            .unwrap_or_else(|| issuer.current_public_key_hex());
-        let (verified_members, verified_previous) = history
-            .vouched_while_current(&anchor)
-            .map(|vouched| {
-                (
-                    vouched.member_public_keys.clone(),
-                    vouched.previous_issuer_keys.clone(),
-                )
-            })
-            .unwrap_or_default();
+        // When issuer.secret is missing, unsigned issuer.json current_public_key
+        // is not a replay anchor. Check-only stores pin trust via the accept list.
+        let (verified_members, verified_previous) = match &secret_public_key {
+            Some(anchor) => history
+                .vouched_while_current(anchor)
+                .map(|vouched| {
+                    (
+                        vouched.member_public_keys.clone(),
+                        vouched.previous_issuer_keys.clone(),
+                    )
+                })
+                .unwrap_or_default(),
+            None => (Vec::new(), Vec::new()),
+        };
         issuer.previous_issuer_keys.retain(|entry| {
             verified_previous
                 .iter()
@@ -1170,7 +1165,7 @@ impl Store {
                 }
             }
         }
-        let log_verify_n = self.highest_log_verify_threshold_n()?;
+        let log_verify_n = history.verify_threshold_n.max(1);
         if issuer.verify_threshold_n < log_verify_n {
             issuer.verify_threshold_n = log_verify_n;
         }
@@ -1244,19 +1239,23 @@ impl Store {
                     .iter()
                     .any(|(key, _)| key.trim() == hex)
         });
-        if let Some(from_secret) = secret_public_key {
+        if let Some(from_secret) = secret_public_key.clone() {
             if issuer.current_public_key.trim() != from_secret {
                 issuer.current_public_key = from_secret;
             }
         }
-        let current = issuer.current_public_key.trim().to_string();
+        // Keep unsigned file current for persist freeze and display. Do not keep
+        // it on public_keys unless issuer.secret anchored it or the log vouched
+        // for it. A planted current after issuer.secret is deleted is not live.
         issuer.public_keys.retain(|key| {
             let trimmed = key.trim();
             if trimmed.is_empty() {
                 return false;
             }
-            if !current.is_empty() && trimmed == current {
-                return true;
+            if let Some(current) = &secret_public_key {
+                if trimmed == current {
+                    return true;
+                }
             }
             verified_members.iter().any(|member| member == trimmed)
         });
@@ -2519,12 +2518,22 @@ fn current_key_from_rotate_note(note: &str) -> Option<String> {
 /// issuer.secret key was current, not the trust at the end of the log. The
 /// replay stops at the first line that does not count, so a planted or
 /// altered line adds nothing after it.
+///
+/// v1 declared-threshold invariant (frozen): a counted line's `threshold_n`
+/// must be >= the replayed threshold in force before it (never decrease). The
+/// line must carry at least that many distinct trusted signatures. After it
+/// counts, the replayed threshold becomes the declared value. Operators raise
+/// n by writing an `issuer_threshold` line that declares the new n and is
+/// signed at that n. The proposed Phase 2 `apply` (`declared_threshold_n !=
+/// self.threshold_n()`, then `EventKind::IssuerThreshold` raises n) is a v2
+/// encoding. v1 logs do not work that way.
 #[derive(Debug, Clone)]
 struct IssuerKeyHistory {
     current_public_key: Option<String>,
     member_public_keys: Vec<String>,
     previous_issuer_keys: Vec<PreviousIssuerKey>,
     threshold_n: u32,
+    verify_threshold_n: u32,
     expected_previous_line_hash: String,
     stopped: bool,
     vouched_while_current: Vec<VouchedIssuerKeys>,
@@ -2553,6 +2562,7 @@ impl IssuerKeyHistory {
             member_public_keys: Vec::new(),
             previous_issuer_keys: Vec::new(),
             threshold_n: 1,
+            verify_threshold_n: 1,
             expected_previous_line_hash: crate::log_chain::EMPTY_PREVIOUS_LINE_HASH.to_string(),
             stopped: false,
             vouched_while_current: Vec::new(),
@@ -2595,6 +2605,9 @@ impl IssuerKeyHistory {
         if crate::log_chain::sha256_hexadecimal(content.as_bytes()) != event.line_hash {
             return false;
         }
+        // v1: declared_threshold_n may be greater than the replayed threshold
+        // (that is how issuer_threshold raises n). It must never be lower.
+        // Counted signatures must meet the declared value. See the struct docs.
         let declared_threshold = event.threshold_n.max(1);
         if declared_threshold < self.threshold_n {
             return false;
@@ -2676,10 +2689,29 @@ impl IssuerKeyHistory {
         }
         self.current_public_key = Some(next_current);
         self.threshold_n = declared_threshold;
+        if event.operation == "issuer_verify_threshold" {
+            if let Some(parsed) = event.note.as_deref().and_then(verify_threshold_n_from_note) {
+                if parsed >= self.verify_threshold_n {
+                    self.verify_threshold_n = parsed;
+                }
+            }
+        }
         self.expected_previous_line_hash =
             crate::log_chain::sha256_hexadecimal(raw_line.as_bytes());
         true
     }
+}
+
+fn verify_threshold_n_from_note(note: &str) -> Option<u32> {
+    const PREFIX: &str = "verify_threshold_n to ";
+    let start = note.find(PREFIX)?;
+    let rest = &note[start + PREFIX.len()..];
+    let token = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('.');
+    token.parse::<u32>().ok()
 }
 
 fn sealed_key_and_kill_date_from_accept_note(note: &str) -> Option<(String, DateTime<Utc>)> {
@@ -2810,6 +2842,154 @@ mod tests {
         assert_eq!(
             store.load_secret().expect("load replaced issuer.secret"),
             "new-secret"
+        );
+    }
+
+    fn laboratory_store() -> (tempfile::TempDir, crate::kernel::Kernel) {
+        let directory = tempdir().expect("create a temporary directory");
+        let kernel = crate::kernel::Kernel::open(directory.path());
+        kernel.initialize().expect("initialize the issuer");
+        (directory, kernel)
+    }
+
+    fn unsigned_threshold_line(
+        store: &Store,
+        operation: &str,
+        threshold_n: u32,
+        note: Option<String>,
+    ) -> String {
+        let previous = store
+            .last_nonempty_log_line()
+            .expect("read the last issuance.log line");
+        let mut event = LogEvent {
+            operation: operation.to_string(),
+            timestamp: Utc::now(),
+            capability_id: None,
+            parent_capability_id: None,
+            instance_id: None,
+            revoke_identifier: None,
+            intent: None,
+            audience: None,
+            note,
+            result: None,
+            challenge_nonce: None,
+            challenge_expires: None,
+            on_behalf_of: None,
+            killed_instance_ids: Vec::new(),
+            killed_capability_ids: Vec::new(),
+            previous_line_hash: String::new(),
+            line_hash: String::new(),
+            issuer_public_key_hex: String::new(),
+            issuer_signature_hex: String::new(),
+            threshold_n,
+            issuer_signatures: Vec::new(),
+        };
+        crate::log_chain::seal_log_event(&mut event, previous.as_deref())
+            .expect("hash the unsigned line");
+        serde_json::to_string(&event).expect("serialize the unsigned line")
+    }
+
+    #[test]
+    fn an_unsigned_appended_log_line_cannot_raise_the_issuance_threshold_floor() {
+        let (_directory, kernel) = laboratory_store();
+        let store = kernel.store();
+        assert_eq!(
+            store.highest_log_threshold_n().expect("read the floor"),
+            1,
+            "init must leave the issuance floor at 1"
+        );
+        store
+            .append_log_line(&unsigned_threshold_line(
+                store,
+                "issuer_threshold",
+                99,
+                Some("Raised threshold_n to 99 without a signature.".to_string()),
+            ))
+            .expect("append an unsigned threshold line");
+        assert_eq!(
+            store
+                .highest_log_threshold_n()
+                .expect("read the floor after the unsigned line"),
+            1,
+            "an unsigned appended line must not raise the issuance floor"
+        );
+        let issuer = store.load_issuer().expect("load the issuer");
+        assert_eq!(
+            issuer.threshold_n, 1,
+            "load_issuer must not take n from an unsigned line"
+        );
+    }
+
+    #[test]
+    fn an_unsigned_appended_note_cannot_raise_the_verify_threshold_floor() {
+        let (_directory, kernel) = laboratory_store();
+        let store = kernel.store();
+        assert_eq!(
+            store
+                .highest_log_verify_threshold_n()
+                .expect("read the verify floor"),
+            1
+        );
+        store
+            .append_log_line(&unsigned_threshold_line(
+                store,
+                "issuer_verify_threshold",
+                1,
+                Some("Raised verify_threshold_n to 99.".to_string()),
+            ))
+            .expect("append an unsigned verify-threshold note");
+        assert_eq!(
+            store
+                .highest_log_verify_threshold_n()
+                .expect("read the verify floor after the unsigned note"),
+            1,
+            "an unsigned appended note must not raise the verify floor"
+        );
+        let issuer = store.load_issuer().expect("load the issuer");
+        assert_eq!(issuer.verify_threshold_n, 1);
+    }
+
+    #[test]
+    fn a_deleted_issuer_secret_is_not_a_replay_anchor_for_unsigned_current() {
+        let (directory, kernel) = laboratory_store();
+        let honest = kernel
+            .store()
+            .load_issuer()
+            .expect("load the honest issuer")
+            .current_public_key_hex();
+        std::fs::remove_file(kernel.store().secret_path()).expect("delete issuer.secret");
+        let planted = "a".repeat(64);
+        let issuer_path = directory.path().join("issuer.json");
+        let mut planted_issuer: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&issuer_path).expect("read issuer.json"))
+                .expect("parse issuer.json");
+        planted_issuer["current_public_key"] = serde_json::json!(planted);
+        std::fs::write(
+            &issuer_path,
+            serde_json::to_string_pretty(&planted_issuer).expect("serialize planted issuer.json"),
+        )
+        .expect("plant unsigned current_public_key");
+        let issuer = kernel
+            .store()
+            .load_issuer()
+            .expect("load_issuer must still read issuer.json without issuer.secret");
+        assert_eq!(
+            issuer.current_public_key.trim(),
+            planted,
+            "file current stays for persist freeze and display"
+        );
+        assert!(
+            !issuer
+                .public_keys
+                .iter()
+                .any(|key| key.trim() == planted || key.trim() == honest),
+            "unsigned current must not enter public_keys without issuer.secret: {:?}",
+            issuer.public_keys
+        );
+        let verify_keys = issuer.accepted_issuer_public_keys_for_verify_at(Utc::now());
+        assert!(
+            !verify_keys.iter().any(|key| key.trim() == planted),
+            "unsigned planted current must not be a live verify key: {verify_keys:?}"
         );
     }
 }

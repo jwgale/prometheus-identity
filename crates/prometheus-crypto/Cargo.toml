@@ -1,0 +1,12 @@
+[package]
+name = "prometheus-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "ML-DSA, Ed25519, and SHA-256 implementations behind prometheus-core crypto traits."
+
+[dependencies]
+prometheus-core.workspace = true

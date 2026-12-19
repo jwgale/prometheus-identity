@@ -1,0 +1,1 @@
+prometheus-presentation|01instance0000000000000000|01agenttype000000000000000|01capability00000000000000|autonomous|read|payments|holder-public|issuer-public|2026-08-19T07:51:00Z|2026-08-19T07:52:00Z
