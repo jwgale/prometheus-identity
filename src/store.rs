@@ -1436,6 +1436,7 @@ impl Store {
         agent_type.issuer_public_key_hex = issuer.current_public_key_hex();
         agent_type.issuer_signature_hex.clear();
         agent_type.issuer_signatures.clear();
+        crate::records::require_unambiguous_agent_type_fields(agent_type)?;
         let message = agent_type_issuer_signature_message(agent_type);
         self.apply_member_signatures(
             "agent type",
@@ -1454,6 +1455,7 @@ impl Store {
         instance.issuer_public_key_hex = issuer.current_public_key_hex();
         instance.issuer_signature_hex.clear();
         instance.issuer_signatures.clear();
+        crate::records::require_unambiguous_instance_fields(instance)?;
         let message = instance_issuer_signature_message(instance);
         self.apply_member_signatures(
             "instance",
@@ -1472,6 +1474,7 @@ impl Store {
         capability.issuer_public_key_hex = issuer.current_public_key_hex();
         capability.issuer_signature_hex.clear();
         capability.issuer_signatures.clear();
+        crate::records::require_unambiguous_capability_fields(capability)?;
         let message = capability_issuer_signature_message(capability);
         self.apply_member_signatures(
             "capability",
@@ -1490,6 +1493,7 @@ impl Store {
         chain.issuer_public_key_hex = issuer.current_public_key_hex();
         chain.issuer_signature_hex.clear();
         chain.issuer_signatures.clear();
+        crate::records::require_unambiguous_chain_fields(chain)?;
         let message = chain_issuer_signature_message(chain);
         self.apply_member_signatures(
             "chain",

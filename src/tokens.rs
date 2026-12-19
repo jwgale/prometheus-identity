@@ -7,7 +7,9 @@ use crate::error::{Error, Result};
 use crate::records::{
     agent_type_issuer_signature_message, capability_issuer_signature_message,
     chain_issuer_signature_message, instance_issuer_signature_message, is_narrower_or_equal,
-    AgentType, Capability, Chain, Instance, Issuer,
+    require_unambiguous_agent_type_fields, require_unambiguous_capability_fields,
+    require_unambiguous_chain_fields, require_unambiguous_instance_fields, AgentType, Capability,
+    Chain, Instance, Issuer,
 };
 use biscuit_auth::builder_ext::{AuthorizerExt, BuilderExt};
 use biscuit_auth::macros::{authorizer, biscuit, block};
@@ -317,6 +319,7 @@ pub fn require_trusted_instance_issuer_signature(
     issuer: &Issuer,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    require_unambiguous_instance_fields(instance)?;
     require_record_issuer_signature(
         issuer,
         now,
@@ -335,6 +338,7 @@ pub fn require_trusted_capability_issuer_signature(
     issuer: &Issuer,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    require_unambiguous_capability_fields(capability)?;
     require_record_issuer_signature(
         issuer,
         now,
@@ -353,6 +357,7 @@ pub fn require_trusted_agent_type_issuer_signature(
     issuer: &Issuer,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    require_unambiguous_agent_type_fields(agent_type)?;
     require_record_issuer_signature(
         issuer,
         now,
@@ -371,6 +376,7 @@ pub fn require_trusted_chain_issuer_signature(
     issuer: &Issuer,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    require_unambiguous_chain_fields(chain)?;
     require_record_issuer_signature(
         issuer,
         now,

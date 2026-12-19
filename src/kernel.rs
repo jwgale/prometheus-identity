@@ -5109,6 +5109,93 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_field_separator_is_refused_at_write() {
+        let (directory, kernel) = laboratory_kernel();
+        let agent_type = laboratory_agent_type(&kernel, "payments", 3);
+        let error = kernel
+            .birth_instance(
+                &agent_type.id,
+                "admin|laboratory".to_string(),
+                BTreeMap::new(),
+                None,
+            )
+            .expect_err("an owner with the signed field separator must be refused");
+        assert!(
+            error.to_string().contains("signed field separator"),
+            "unexpected birth error: {error}"
+        );
+        let instance_files = std::fs::read_dir(directory.path().join("instances"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(instance_files, 0);
+        for (owner, crypto_profile) in [
+            (
+                "admin|laboratory".to_string(),
+                crate::issuer_crypto::LABORATORY_ISSUER_CRYPTO_PROFILE.to_string(),
+            ),
+            (
+                "laboratory".to_string(),
+                format!(
+                    "{}|payments",
+                    crate::issuer_crypto::LABORATORY_ISSUER_CRYPTO_PROFILE
+                ),
+            ),
+        ] {
+            let error = kernel
+                .add_agent_type(
+                    owner,
+                    vec!["read".to_string()],
+                    "payments".to_string(),
+                    1,
+                    crypto_profile,
+                    3600,
+                )
+                .expect_err("an agent type field with the signed field separator must be refused");
+            assert!(
+                error.to_string().contains("signed field separator"),
+                "unexpected agent type error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signed_field_separator_cannot_shift_one_signed_instance_into_another() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (instance, _capability) = laboratory_capability(&kernel);
+        let issuer = kernel.store().load_issuer().expect("load the issuer");
+        let secret = kernel
+            .store()
+            .load_secret()
+            .expect("load the issuer secret");
+        let mut signed = instance.clone();
+        signed.owner = "admin|laboratory".to_string();
+        signed.issuer_public_key_hex = issuer.current_public_key_hex();
+        signed.issuer_signatures.clear();
+        signed.issuer_signature_hex = crate::issuer_crypto::sign_with_module_lattice_secret(
+            &secret,
+            &crate::records::instance_issuer_signature_message(&signed),
+        )
+        .expect("sign the record the way a store without the separator check did");
+        let mut shifted = signed.clone();
+        shifted.id = format!("{}|{}", signed.id, signed.agent_type_id);
+        shifted.agent_type_id = "admin".to_string();
+        shifted.owner = "laboratory".to_string();
+        assert_eq!(
+            crate::records::instance_issuer_signature_message(&signed),
+            crate::records::instance_issuer_signature_message(&shifted)
+        );
+        for record in [&signed, &shifted] {
+            let error =
+                tokens::require_trusted_instance_issuer_signature(record, &issuer, Utc::now())
+                    .expect_err("a record with the signed field separator must be refused");
+            assert!(
+                error.to_string().contains("signed field separator"),
+                "unexpected verify error: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn spawn_constrains_the_child_act_authority_to_the_parent() {
         let (_directory, kernel) = laboratory_kernel();
         let agent_type = laboratory_agent_type(&kernel, "payments", 3);
