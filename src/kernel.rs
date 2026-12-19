@@ -864,7 +864,7 @@ impl Kernel {
     ) -> Result<Instance> {
         self.require_issuer_not_sealed()?;
         let agent_type = self.load_trusted_agent_type(agent_type_id)?;
-        self.create_live_instance(&agent_type, owner, attributes, parent_instance_id)
+        self.create_live_instance(&agent_type, owner, attributes, parent_instance_id, None)
     }
 
     /// Create an instance and the first capability as one issuance.
@@ -881,7 +881,7 @@ impl Kernel {
         self.require_issuer_not_sealed()?;
         let agent_type = self.load_trusted_agent_type(agent_type_id)?;
         self.require_mint_allowed(&agent_type, intent, audience)?;
-        let instance = self.create_live_instance(&agent_type, owner, attributes, None)?;
+        let instance = self.create_live_instance(&agent_type, owner, attributes, None, None)?;
         let (capability, _chain) = self.issue_capability_record(
             &instance,
             &agent_type,
@@ -941,6 +941,11 @@ impl Kernel {
         }
         self.require_capability_not_revoked(&parent_capability)?;
         self.require_present_in_issuance_log(&parent_capability.id)?;
+        if self.now() >= parent_capability.expires {
+            return Err(Error::kernel(
+                "The parent capability has expired. Spawn is refused. A child cannot outlive the parent capability.",
+            ));
+        }
         let agent_type = self.load_trusted_agent_type(&parent_instance.agent_type_id)?;
         self.require_mint_allowed(&agent_type, intent, audience)?;
         if !is_narrower_or_equal(audience, &parent_capability.audience) {
@@ -973,6 +978,7 @@ impl Kernel {
             owner,
             attributes,
             Some(parent_instance.id.clone()),
+            Some(parent_instance.expires.min(parent_capability.expires)),
         )?;
         let (capability, _chain) = self.issue_capability_record(
             &child,
@@ -2253,15 +2259,26 @@ impl Kernel {
         Ok(())
     }
 
+    /// `not_after` caps the instance expiry. Spawn passes the parent expiry so a child
+    /// and every capability minted for it end no later than the parent.
     fn create_live_instance(
         &self,
         agent_type: &AgentType,
         owner: String,
         attributes: BTreeMap<String, String>,
         parent_instance_id: Option<String>,
+        not_after: Option<DateTime<Utc>>,
     ) -> Result<Instance> {
         let born = self.now();
-        let expires = born + Duration::seconds(agent_type.lifetime_seconds as i64);
+        let mut expires = born + Duration::seconds(agent_type.lifetime_seconds as i64);
+        if let Some(not_after) = not_after {
+            expires = expires.min(not_after);
+        }
+        if expires <= born {
+            return Err(Error::kernel(
+                "The new instance would expire at birth. A child cannot outlive its parent. Birth is refused.",
+            ));
+        }
         let holder_key_pair = tokens::generate_keypair();
         let holder_public_key = tokens::public_key_hexadecimal(&holder_key_pair);
         let identifier = new_identifier();
@@ -5029,6 +5046,66 @@ mod tests {
                 Some("autonomous"),
             )
             .expect("the child capability must verify");
+    }
+
+    #[test]
+    fn a_late_spawn_clamps_the_child_to_the_parent_expiry() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (parent, capability) = laboratory_capability(&kernel);
+        kernel.set_now_for_test(parent.born + Duration::seconds(3000));
+        let parent_nonce = fresh_challenge(&kernel, &parent);
+        let child = kernel
+            .spawn_child(
+                &parent.id,
+                &capability.id,
+                "child".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments/prod",
+                None,
+                Some(&holder_proof(&kernel, &parent)),
+                Some(&parent_nonce),
+            )
+            .expect("a spawn inside the parent life must succeed");
+        assert!(child.instance.expires <= parent.expires);
+        assert!(child.instance.expires <= capability.expires);
+        assert!(child.capability.expires <= capability.expires);
+        let stored = kernel
+            .store()
+            .load_capability(&child.capability.id)
+            .expect("load the child capability");
+        assert!(stored.expires <= capability.expires);
+    }
+
+    #[test]
+    fn spawn_is_refused_once_the_parent_capability_has_expired() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (parent, capability) = laboratory_capability(&kernel);
+        kernel.set_now_for_test(capability.expires);
+        let parent_nonce = fresh_challenge(&kernel, &parent);
+        let error = kernel
+            .spawn_child(
+                &parent.id,
+                &capability.id,
+                "child".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments/prod",
+                None,
+                Some(&holder_proof(&kernel, &parent)),
+                Some(&parent_nonce),
+            )
+            .expect_err("a spawn at the parent capability expiry must fail");
+        assert!(
+            error.to_string().contains("parent capability has expired"),
+            "unexpected spawn error: {error}"
+        );
+        assert!(kernel
+            .store()
+            .read_log()
+            .unwrap()
+            .iter()
+            .all(|event| event.operation != "spawn"));
     }
 
     #[test]
