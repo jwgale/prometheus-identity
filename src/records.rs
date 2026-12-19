@@ -1,6 +1,7 @@
 //! These five records are the only stored objects.
 //! A name is not a key. An instance identifier is not a holder key.
 
+use crate::error::{Error, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -630,6 +631,112 @@ pub fn chain_issuer_signature_message(chain: &Chain) -> String {
         },
         chain.issuer_public_key_hex,
     )
+}
+
+/// The field separator of every record issuer signature message above.
+pub const SIGNED_FIELD_SEPARATOR: char = '|';
+
+/// The separator between sorted intents inside the agent type signed message.
+pub const SIGNED_INTENT_SEPARATOR: char = ',';
+
+fn require_no_signed_field_separator(record: &str, field: &str, value: &str) -> Result<()> {
+    if value.contains(SIGNED_FIELD_SEPARATOR) {
+        return Err(Error::denied(format!(
+            "The {record} {field} contains the signed field separator {SIGNED_FIELD_SEPARATOR}. \
+             A separator inside a field lets two different records share one signed message. \
+             The record is refused. The check fails closed."
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse an agent type whose signed message would not split back into its own fields.
+/// Writes and verifies both call this before any signature work.
+pub fn require_unambiguous_agent_type_fields(agent_type: &AgentType) -> Result<()> {
+    for (field, value) in [
+        ("id", agent_type.id.as_str()),
+        ("owner", agent_type.owner.as_str()),
+        (
+            "authorization_limit",
+            agent_type.authorization_limit.as_str(),
+        ),
+        ("crypto_profile", agent_type.crypto_profile.as_str()),
+        (
+            "issuer_public_key_hex",
+            agent_type.issuer_public_key_hex.as_str(),
+        ),
+    ] {
+        require_no_signed_field_separator("agent type", field, value)?;
+    }
+    for intent in &agent_type.allowed_intents {
+        require_no_signed_field_separator("agent type", "allowed intent", intent)?;
+        if intent.contains(SIGNED_INTENT_SEPARATOR) {
+            return Err(Error::denied(format!(
+                "The agent type allowed intent contains the signed intent separator {SIGNED_INTENT_SEPARATOR}. \
+                 A separator inside an intent lets two different intent lists share one signed message. \
+                 The record is refused. The check fails closed."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an instance whose signed message would not split back into its own fields.
+pub fn require_unambiguous_instance_fields(instance: &Instance) -> Result<()> {
+    for (field, value) in [
+        ("id", instance.id.as_str()),
+        ("agent_type_id", instance.agent_type_id.as_str()),
+        ("owner", instance.owner.as_str()),
+        ("holder_public_key", instance.holder_public_key.as_str()),
+        (
+            "parent_instance_id",
+            instance.parent_instance_id.as_deref().unwrap_or(""),
+        ),
+        (
+            "issuer_public_key_hex",
+            instance.issuer_public_key_hex.as_str(),
+        ),
+    ] {
+        require_no_signed_field_separator("instance", field, value)?;
+    }
+    Ok(())
+}
+
+/// Refuse a capability whose signed message would not split back into its own fields.
+pub fn require_unambiguous_capability_fields(capability: &Capability) -> Result<()> {
+    for (field, value) in [
+        ("id", capability.id.as_str()),
+        ("instance_id", capability.instance_id.as_str()),
+        ("on_behalf_of", capability.on_behalf_of.as_str()),
+        ("intent", capability.intent.as_str()),
+        ("audience", capability.audience.as_str()),
+        (
+            "issuer_public_key_hex",
+            capability.issuer_public_key_hex.as_str(),
+        ),
+    ] {
+        require_no_signed_field_separator("capability", field, value)?;
+    }
+    Ok(())
+}
+
+/// Refuse a chain whose signed message would not split back into its own fields.
+pub fn require_unambiguous_chain_fields(chain: &Chain) -> Result<()> {
+    for (field, value) in [
+        ("capability_id", chain.capability_id.as_str()),
+        (
+            "parent_capability_id",
+            chain.parent_capability_id.as_deref().unwrap_or(""),
+        ),
+        ("attenuated_by", chain.attenuated_by.as_str()),
+        (
+            "issuer_public_key_hex",
+            chain.issuer_public_key_hex.as_str(),
+        ),
+    ] {
+        require_no_signed_field_separator("chain", field, value)?;
+    }
+    Ok(())
 }
 
 /// Documented signed bytes for an issuance-log line issuer signature.

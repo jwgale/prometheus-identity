@@ -18,6 +18,7 @@ use std::sync::Mutex;
 pub struct Store {
     root: PathBuf,
     extra_member_secret_paths: Mutex<Vec<PathBuf>>,
+    issuer_key_history: Mutex<Option<IssuerKeyHistoryCache>>,
 }
 
 impl Store {
@@ -25,6 +26,7 @@ impl Store {
         Self {
             root: root.as_ref().to_path_buf(),
             extra_member_secret_paths: Mutex::new(Vec::new()),
+            issuer_key_history: Mutex::new(None),
         }
     }
 
@@ -893,29 +895,42 @@ impl Store {
         Ok(dates)
     }
 
-    /// Signed issuer member public keys on issuer_member_add notes.
-    /// Walks read_log only. This function must not call load_issuer.
-    /// Each issuer_member_add note stores public_key as hex.
-    /// Unparseable notes are skipped. The same public key on more than
-    /// one member-add line is stored once.
-    pub fn signed_issuer_member_public_keys(&self) -> Result<Vec<String>> {
-        let mut keys: Vec<String> = Vec::new();
-        for event in self.read_log()? {
-            if event.operation != "issuer_member_add" {
-                continue;
-            }
-            let Some(note) = event.note.as_deref() else {
-                continue;
-            };
-            let Some(public_key) = member_public_key_from_member_add_note(note) else {
-                continue;
-            };
-            if keys.iter().any(|existing| existing == &public_key) {
-                continue;
-            }
-            keys.push(public_key);
-        }
-        Ok(keys)
+    /// Issuer members and previous keys that the issuance log vouches for.
+    /// Replays issuance.log through the first line that fails. See IssuerKeyHistory.
+    /// The replay is cached per store and resumes after the last replayed
+    /// complete line while that prefix is unchanged. A rewritten prefix
+    /// replays from the first line. This function must not call load_issuer.
+    fn issuer_key_history(&self, biscuit_public_key_hex: &str) -> Result<IssuerKeyHistory> {
+        let text = self.log_text()?;
+        let complete_length = text.rfind('\n').map_or(0, |index| index + 1);
+        let (complete, unterminated) = text.split_at(complete_length);
+        let mut cache = self
+            .issuer_key_history
+            .lock()
+            .expect("issuer key history lock");
+        let resume = cache.as_ref().filter(|cached| {
+            cached.biscuit_public_key_hex == biscuit_public_key_hex
+                && cached.replayed_length <= complete.len()
+                && crate::log_chain::sha256_hexadecimal(
+                    &complete.as_bytes()[..cached.replayed_length],
+                ) == cached.replayed_sha256
+        });
+        let (mut history, start) = match resume {
+            Some(cached) => (cached.history.clone(), cached.replayed_length),
+            None => (IssuerKeyHistory::new(), 0),
+        };
+        history.replay(&complete[start..], biscuit_public_key_hex);
+        *cache = Some(IssuerKeyHistoryCache {
+            biscuit_public_key_hex: biscuit_public_key_hex.to_string(),
+            replayed_length: complete.len(),
+            replayed_sha256: crate::log_chain::sha256_hexadecimal(complete.as_bytes()),
+            history: history.clone(),
+        });
+        drop(cache);
+        // A line still being appended has no newline yet. It may count now, but it
+        // is not cached, and a line that does not parse yet does not end the replay.
+        history.replay(unterminated, biscuit_public_key_hex);
+        Ok(history)
     }
 
     /// Earliest parseable accepted-previous-key kill_date on a signed
@@ -1022,13 +1037,20 @@ impl Store {
     /// issuer.kill_date on an issuer_seal note, set the in-memory kill_date
     /// to that signed date. Do not write the file. A planted later date is
     /// not live.
-    /// If a previous_issuer_keys kill_date is later than the earliest signed
-    /// kill_date on an issuer_rotate note for that public key, set the
-    /// in-memory previous-key kill_date to that signed date. Do not write
-    /// the file. A planted later previous-key date is not live.
-    /// If a signed issuer_rotate note records a previous public key that
+    /// Members and previous keys come from the verified issuance.log replay
+    /// in IssuerKeyHistory, as of the last counted line while the
+    /// issuer.secret key was current. An unsigned note or file entry never
+    /// adds trust.
+    /// If unsigned issuer.json previous_issuer_keys holds a key that no
+    /// verified issuer_rotate line moved out of the current slot, drop that
+    /// extra in memory. Do not write the file. A planted extra is not live.
+    /// If a verified issuer_rotate line records a previous public key that
     /// is not in the file, restore that previous key in memory. Do not
     /// write the file. A planted drop is not live.
+    /// If a previous_issuer_keys kill_date is later than the earliest
+    /// kill_date on any issuer_rotate note for that public key, set the
+    /// in-memory previous-key kill_date to that date. Do not write the
+    /// file. A planted later previous-key date is not live.
     /// If the unsigned file verify_threshold_n is lower than the
     /// highest signed issuer_verify_threshold note n, set the
     /// in-memory n to that log n. Do not write the file. A planted
@@ -1060,7 +1082,7 @@ impl Store {
     /// Honest issuer_seal on the issuing store is not a seal_accept
     /// line. That first seal write does not require a prior seal_accept.
     /// If unsigned issuer.json public_keys holds a key that is not the
-    /// current public key and is not a signed issuer_member_add public key,
+    /// current public key and is not a verified issuer_member_add public key,
     /// drop that extra in memory. Do not write the file. A planted extra
     /// is not a live verify key.
     /// If unsigned issuer.json current_public_key does not match
@@ -1090,30 +1112,63 @@ impl Store {
                 issuer.kill_date = Some(signed_date);
             }
         }
-        let signed_previous = self.signed_previous_issuer_key_kill_dates()?;
-        for entry in &mut issuer.previous_issuer_keys {
-            let hex = entry.public_key_hex.trim();
-            let Some((_, signed)) = signed_previous.iter().find(|(key, _)| key.trim() == hex)
-            else {
-                continue;
-            };
-            if entry.kill_date > *signed {
-                entry.kill_date = *signed;
-            }
-        }
-        for (public_key_hex, kill_date) in &signed_previous {
-            let hex = public_key_hex.trim();
+        let secret_public_key = self
+            .load_secret()
+            .ok()
+            .and_then(|secret| {
+                crate::issuer_crypto::public_key_hexadecimal_from_secret(&secret).ok()
+            })
+            .map(|public_key| public_key.trim().to_string())
+            .filter(|public_key| !public_key.is_empty());
+        // Log-vouched members and previous keys count as of the last counted line
+        // while the issuer.secret key was current. A later line that rotates to a
+        // key this store does not hold changes nothing here.
+        let history = self.issuer_key_history(&issuer.biscuit_public_key_hex)?;
+        let anchor = secret_public_key
+            .clone()
+            .unwrap_or_else(|| issuer.current_public_key_hex());
+        let (verified_members, verified_previous) = history
+            .vouched_while_current(&anchor)
+            .map(|vouched| {
+                (
+                    vouched.member_public_keys.clone(),
+                    vouched.previous_issuer_keys.clone(),
+                )
+            })
+            .unwrap_or_default();
+        issuer.previous_issuer_keys.retain(|entry| {
+            verified_previous
+                .iter()
+                .any(|verified| verified.public_key_hex == entry.public_key_hex.trim())
+        });
+        for verified in &verified_previous {
             let already_present = issuer
                 .previous_issuer_keys
                 .iter()
-                .any(|entry| entry.public_key_hex.trim() == hex);
-            if already_present {
-                continue;
+                .any(|entry| entry.public_key_hex.trim() == verified.public_key_hex);
+            if !already_present {
+                issuer.previous_issuer_keys.push(verified.clone());
             }
-            issuer.previous_issuer_keys.push(PreviousIssuerKey {
-                public_key_hex: hex.to_string(),
-                kill_date: *kill_date,
-            });
+        }
+        let signed_previous = self.signed_previous_issuer_key_kill_dates()?;
+        for entry in &mut issuer.previous_issuer_keys {
+            let hex = entry.public_key_hex.trim();
+            let earliest = verified_previous
+                .iter()
+                .filter(|verified| verified.public_key_hex == hex)
+                .map(|verified| verified.kill_date)
+                .chain(
+                    signed_previous
+                        .iter()
+                        .filter(|(key, _)| key.trim() == hex)
+                        .map(|(_, signed)| *signed),
+                )
+                .min();
+            if let Some(earliest) = earliest {
+                if entry.kill_date > earliest {
+                    entry.kill_date = earliest;
+                }
+            }
         }
         let log_verify_n = self.highest_log_verify_threshold_n()?;
         if issuer.verify_threshold_n < log_verify_n {
@@ -1189,17 +1244,11 @@ impl Store {
                     .iter()
                     .any(|(key, _)| key.trim() == hex)
         });
-        if let Ok(secret) = self.load_secret() {
-            if let Ok(from_secret) =
-                crate::issuer_crypto::public_key_hexadecimal_from_secret(&secret)
-            {
-                let from_secret = from_secret.trim().to_string();
-                if !from_secret.is_empty() && issuer.current_public_key.trim() != from_secret {
-                    issuer.current_public_key = from_secret;
-                }
+        if let Some(from_secret) = secret_public_key {
+            if issuer.current_public_key.trim() != from_secret {
+                issuer.current_public_key = from_secret;
             }
         }
-        let signed_members = self.signed_issuer_member_public_keys()?;
         let current = issuer.current_public_key.trim().to_string();
         issuer.public_keys.retain(|key| {
             let trimmed = key.trim();
@@ -1209,7 +1258,7 @@ impl Store {
             if !current.is_empty() && trimmed == current {
                 return true;
             }
-            signed_members.iter().any(|signed| signed.trim() == trimmed)
+            verified_members.iter().any(|member| member == trimmed)
         });
         Ok(issuer)
     }
@@ -1436,6 +1485,7 @@ impl Store {
         agent_type.issuer_public_key_hex = issuer.current_public_key_hex();
         agent_type.issuer_signature_hex.clear();
         agent_type.issuer_signatures.clear();
+        crate::records::require_unambiguous_agent_type_fields(agent_type)?;
         let message = agent_type_issuer_signature_message(agent_type);
         self.apply_member_signatures(
             "agent type",
@@ -1454,6 +1504,7 @@ impl Store {
         instance.issuer_public_key_hex = issuer.current_public_key_hex();
         instance.issuer_signature_hex.clear();
         instance.issuer_signatures.clear();
+        crate::records::require_unambiguous_instance_fields(instance)?;
         let message = instance_issuer_signature_message(instance);
         self.apply_member_signatures(
             "instance",
@@ -1472,6 +1523,7 @@ impl Store {
         capability.issuer_public_key_hex = issuer.current_public_key_hex();
         capability.issuer_signature_hex.clear();
         capability.issuer_signatures.clear();
+        crate::records::require_unambiguous_capability_fields(capability)?;
         let message = capability_issuer_signature_message(capability);
         self.apply_member_signatures(
             "capability",
@@ -1490,6 +1542,7 @@ impl Store {
         chain.issuer_public_key_hex = issuer.current_public_key_hex();
         chain.issuer_signature_hex.clear();
         chain.issuer_signatures.clear();
+        crate::records::require_unambiguous_chain_fields(chain)?;
         let message = chain_issuer_signature_message(chain);
         self.apply_member_signatures(
             "chain",
@@ -1909,6 +1962,47 @@ impl Store {
     pub fn append_log(&self, event: &LogEvent) -> Result<()> {
         let line = self.sealed_log_line(event)?;
         self.append_log_line(&line)
+    }
+
+    /// Seal and append one issuance-log line signed by exactly these member
+    /// secrets. The first member names issuer_public_key_hex. Rotate uses this
+    /// between writing the new issuer.secret and appending its rotate line.
+    /// Until that line exists, load_issuer vouches for no member under the new
+    /// key, so append_log could not gather the member signatures. Fewer
+    /// signatures than the line threshold_n are refused before the write.
+    pub fn append_log_signed_by_members(
+        &self,
+        event: &LogEvent,
+        members: &[(String, String)],
+    ) -> Result<()> {
+        let Some((_, signing_public_key)) = members.first() else {
+            return Err(Error::denied(
+                "No issuer member secret was named for this issuance log line. The check fails closed.",
+            ));
+        };
+        let previous = self.last_nonempty_log_line()?;
+        let mut event = event.clone();
+        event.issuer_signature_hex.clear();
+        event.issuer_signatures.clear();
+        event.issuer_public_key_hex = signing_public_key.trim().to_string();
+        crate::log_chain::seal_log_event(&mut event, previous.as_deref())?;
+        let message = issuance_log_line_issuer_signature_message(&event);
+        let signatures = crate::threshold::sign_message_with_member_secrets(members, &message)?;
+        let threshold_n = event.threshold_n.max(1);
+        if (signatures.len() as u32) < threshold_n {
+            return Err(Error::denied(format!(
+                "The issuance log line needs {threshold_n} member signatures. Only {} member secrets signed. The check fails closed.",
+                signatures.len()
+            )));
+        }
+        event.issuer_signature_hex = crate::threshold::signature_hex_for_public_key(
+            &signatures,
+            &event.issuer_public_key_hex,
+        );
+        if threshold_n > 1 {
+            event.issuer_signatures = signatures;
+        }
+        self.append_log_line(&serde_json::to_string(&event)?)
     }
 
     /// Walk the local SHA-256 hash chain and each line issuer signature. A break fails closed.
@@ -2390,6 +2484,202 @@ fn previous_key_and_kill_date_from_rotate_note(note: &str) -> Option<(String, Da
     };
     let parsed = DateTime::parse_from_rfc3339(kill_token).ok()?;
     Some((public_key, parsed.with_timezone(&Utc)))
+}
+
+/// Parse current_public_key from an issuer_rotate note. Do not panic.
+fn current_key_from_rotate_note(note: &str) -> Option<String> {
+    const PREFIX: &str = "current_public_key=";
+    let start = note.find(PREFIX)?;
+    let rest = &note[start + PREFIX.len()..];
+    let public_key = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('.')
+        .trim()
+        .to_string();
+    if public_key.is_empty() {
+        return None;
+    }
+    Some(public_key)
+}
+
+/// Issuer trust that issuance.log itself vouches for, rebuilt by replaying the
+/// log in order.
+///
+/// A line counts only when it links to the previous raw line, hashes to its
+/// own line_hash, declares a threshold_n no lower than any earlier line, and
+/// carries that many distinct signatures from keys the replay already trusts.
+/// The first line names the first current key. A member key is trusted only
+/// after a counted issuer_member_add line names it. A previous key is trusted
+/// only after a counted issuer_rotate line moves it out of the current slot.
+/// Honest rotate lines are signed by the new key and the other members, so a
+/// rotate line counts against those keys. At threshold_n 1 that lets the line
+/// author pick the new key, so load_issuer takes the trust recorded while the
+/// issuer.secret key was current, not the trust at the end of the log. The
+/// replay stops at the first line that does not count, so a planted or
+/// altered line adds nothing after it.
+#[derive(Debug, Clone)]
+struct IssuerKeyHistory {
+    current_public_key: Option<String>,
+    member_public_keys: Vec<String>,
+    previous_issuer_keys: Vec<PreviousIssuerKey>,
+    threshold_n: u32,
+    expected_previous_line_hash: String,
+    stopped: bool,
+    vouched_while_current: Vec<VouchedIssuerKeys>,
+}
+
+/// Members and previous keys as of the last counted line while one key was current.
+#[derive(Debug, Clone)]
+struct VouchedIssuerKeys {
+    current_public_key: String,
+    member_public_keys: Vec<String>,
+    previous_issuer_keys: Vec<PreviousIssuerKey>,
+}
+
+#[derive(Debug)]
+struct IssuerKeyHistoryCache {
+    biscuit_public_key_hex: String,
+    replayed_length: usize,
+    replayed_sha256: String,
+    history: IssuerKeyHistory,
+}
+
+impl IssuerKeyHistory {
+    fn new() -> Self {
+        Self {
+            current_public_key: None,
+            member_public_keys: Vec::new(),
+            previous_issuer_keys: Vec::new(),
+            threshold_n: 1,
+            expected_previous_line_hash: crate::log_chain::EMPTY_PREVIOUS_LINE_HASH.to_string(),
+            stopped: false,
+            vouched_while_current: Vec::new(),
+        }
+    }
+
+    /// Trust as of the last counted line while `current_public_key` was current.
+    /// None when no counted line ever had that key current.
+    fn vouched_while_current(&self, current_public_key: &str) -> Option<&VouchedIssuerKeys> {
+        self.vouched_while_current
+            .iter()
+            .find(|vouched| vouched.current_public_key == current_public_key)
+    }
+
+    fn replay(&mut self, text: &str, biscuit_public_key_hex: &str) {
+        for raw_line in text.lines() {
+            if self.stopped {
+                return;
+            }
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            if !self.replay_line(raw_line, biscuit_public_key_hex) {
+                self.stopped = true;
+            }
+        }
+    }
+
+    /// Apply one raw line. Return false and change nothing when the line does not count.
+    fn replay_line(&mut self, raw_line: &str, biscuit_public_key_hex: &str) -> bool {
+        let Ok(event) = serde_json::from_str::<LogEvent>(raw_line) else {
+            return false;
+        };
+        if event.previous_line_hash != self.expected_previous_line_hash {
+            return false;
+        }
+        let Ok(content) = crate::log_chain::line_hash_content(&event) else {
+            return false;
+        };
+        if crate::log_chain::sha256_hexadecimal(content.as_bytes()) != event.line_hash {
+            return false;
+        }
+        let declared_threshold = event.threshold_n.max(1);
+        if declared_threshold < self.threshold_n {
+            return false;
+        }
+        let rotate = if event.operation == "issuer_rotate" {
+            event.note.as_deref().and_then(|note| {
+                let (previous, kill_date) = previous_key_and_kill_date_from_rotate_note(note)?;
+                Some((previous, current_key_from_rotate_note(note)?, kill_date))
+            })
+        } else {
+            None
+        };
+        let current = match (&self.current_public_key, &rotate) {
+            (Some(current), _) => current.clone(),
+            (None, Some((previous, _, _))) => previous.clone(),
+            (None, None) => event.issuer_public_key_hex.trim().to_string(),
+        };
+        let rotation = rotate.filter(|(previous, _, _)| *previous == current);
+        let mut signers = self.member_public_keys.clone();
+        match &rotation {
+            Some((_, new_current, _)) => signers.push(new_current.clone()),
+            None => signers.push(current.clone()),
+        }
+        let signatures = crate::threshold::collect_member_signatures(
+            &event.issuer_signatures,
+            &event.issuer_public_key_hex,
+            &event.issuer_signature_hex,
+        );
+        let message = issuance_log_line_issuer_signature_message(&event);
+        let counted = crate::threshold::count_valid_threshold_signatures(
+            &signatures,
+            &message,
+            &signers,
+            biscuit_public_key_hex,
+        );
+        if counted < declared_threshold {
+            return false;
+        }
+        let mut next_current = current;
+        if event.operation == "issuer_member_add" {
+            if let Some(member) = event
+                .note
+                .as_deref()
+                .and_then(member_public_key_from_member_add_note)
+            {
+                if member != next_current && !self.member_public_keys.contains(&member) {
+                    self.member_public_keys.push(member);
+                }
+            }
+        }
+        if let Some((previous, new_current, kill_date)) = rotation {
+            match self
+                .previous_issuer_keys
+                .iter_mut()
+                .find(|entry| entry.public_key_hex == previous)
+            {
+                Some(entry) => entry.kill_date = entry.kill_date.min(kill_date),
+                None => self.previous_issuer_keys.push(PreviousIssuerKey {
+                    public_key_hex: previous,
+                    kill_date,
+                }),
+            }
+            self.member_public_keys
+                .retain(|member| *member != new_current);
+            next_current = new_current;
+        }
+        let vouched = VouchedIssuerKeys {
+            current_public_key: next_current.clone(),
+            member_public_keys: self.member_public_keys.clone(),
+            previous_issuer_keys: self.previous_issuer_keys.clone(),
+        };
+        match self
+            .vouched_while_current
+            .iter_mut()
+            .find(|existing| existing.current_public_key == next_current)
+        {
+            Some(existing) => *existing = vouched,
+            None => self.vouched_while_current.push(vouched),
+        }
+        self.current_public_key = Some(next_current);
+        self.threshold_n = declared_threshold;
+        self.expected_previous_line_hash =
+            crate::log_chain::sha256_hexadecimal(raw_line.as_bytes());
+        true
+    }
 }
 
 fn sealed_key_and_kill_date_from_accept_note(note: &str) -> Option<(String, DateTime<Utc>)> {

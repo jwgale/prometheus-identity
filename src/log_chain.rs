@@ -188,7 +188,9 @@ fn require_present_hash_field(
 }
 
 /// Walk issuance.log. A missing field, a wrong previous_line_hash, a wrong line_hash,
-/// or a missing or untrusted issuer signature fails closed.
+/// a line that declares a lower threshold_n than an earlier line, or a missing or
+/// untrusted issuer signature fails closed. threshold_n can only be raised, so a
+/// lower declared value is a line signed below the threshold in force.
 /// An empty log is an intact empty chain.
 /// trusted_keys are this store current and previous keys, or the accept list
 /// when this is a copied foreign log.
@@ -203,6 +205,7 @@ pub fn verify_issuance_log_text_with_threshold(
     biscuit_public_key_hex: &str,
 ) -> Result<()> {
     let mut expected_previous_line_hash = EMPTY_PREVIOUS_LINE_HASH.to_string();
+    let mut highest_declared_threshold = 1u32;
     for raw_line in text.lines() {
         if raw_line.trim().is_empty() {
             continue;
@@ -238,10 +241,17 @@ pub fn verify_issuance_log_text_with_threshold(
                 "The line_hash does not match this line. The issuance log hash chain is broken. The check fails closed.",
             ));
         }
+        let declared_threshold = event.threshold_n.max(1);
+        if declared_threshold < highest_declared_threshold {
+            return Err(Error::denied(format!(
+                "The issuance log line declares threshold_n {declared_threshold} after an earlier line declared {highest_declared_threshold}. threshold_n is never lowered. The check fails closed."
+            )));
+        }
+        highest_declared_threshold = declared_threshold;
         require_issuance_log_line_issuer_signature_with_threshold(
             &event,
             trusted_keys,
-            event.threshold_n.max(1),
+            declared_threshold,
             biscuit_public_key_hex,
         )?;
         expected_previous_line_hash = sha256_hexadecimal(raw_line.as_bytes());
