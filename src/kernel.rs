@@ -440,9 +440,10 @@ impl Kernel {
             ));
         }
         // Stolen member one at issuance n=2 must not replace issuer.secret.
-        // Check member secrets before any write. append_log later would refuse,
-        // but save_secret and save_issuer would already have swapped the current key.
-        self.store
+        // Check member secrets before any write. The rotate line append would
+        // refuse, but save_secret would already have swapped the current key.
+        let members = self
+            .store
             .member_secrets_for_threshold_sign("issuer rotate")?;
         let new_pair = crate::issuer_crypto::generate_module_lattice_key_pair()?;
         let new_public_key = new_pair.public_key_hexadecimal.clone();
@@ -488,9 +489,35 @@ impl Kernel {
                 .accepted_issuer_public_keys
                 .push(new_public_key.clone());
         }
+        let rotate_event = self.issuance_event(
+            "issuer_rotate",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(format!(
+                "Laboratory Module-Lattice rotate of the current key. The Biscuit envelope key stays. threshold_n is unchanged. previous_public_key={current_public_key} current_public_key={new_public_key} kill_date={}. New acts use the new current key plus any remaining members. The previous key remains trusted for verify until kill_date. This is not a Shamir split. This is not FROST. This is not a production FIPS module. This is not a post-quantum Biscuit.",
+                kill_date.to_rfc3339()
+            )),
+        );
+        let mut rotate_signers = vec![(
+            new_pair.secret_key_hexadecimal.clone(),
+            new_public_key.clone(),
+        )];
+        rotate_signers.extend(
+            members
+                .into_iter()
+                .filter(|(_, public_key)| public_key != &current_public_key),
+        );
         // Write the new secret first so save_issuer can require current_public_key
         // matches issuer.secret. A persist that swaps current without that secret is refused.
         self.store.save_secret(&new_pair.secret_key_hexadecimal)?;
+        // The signed rotate line is what makes the old key a trusted previous key on
+        // load. Append it before save_issuer and before records are re-signed.
+        self.store
+            .append_log_signed_by_members(&rotate_event, &rotate_signers)?;
         self.store.save_issuer(&issuer)?;
         let new_secret = self.store.load_secret()?;
         if new_secret == current_secret {
@@ -505,19 +532,6 @@ impl Kernel {
             ));
         }
         self.resign_store_records()?;
-        self.store.append_log(&self.issuance_event(
-            "issuer_rotate",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(format!(
-                "Laboratory Module-Lattice rotate of the current key. The Biscuit envelope key stays. threshold_n is unchanged. previous_public_key={current_public_key} current_public_key={new_public_key} kill_date={}. New acts use the new current key plus any remaining members. The previous key remains trusted for verify until kill_date. This is not a Shamir split. This is not FROST. This is not a production FIPS module. This is not a post-quantum Biscuit.",
-                kill_date.to_rfc3339()
-            )),
-        ))?;
         Ok(issuer)
     }
 
@@ -15809,6 +15823,348 @@ mod tests {
             "unexpected biscuit-member error: {error}"
         );
         let _ = (biscuit_secret, message);
+    }
+
+    fn plant_issuer_json_public_key(kernel: &Kernel, public_key_hex: &str) {
+        let path = kernel.store().issuer_path();
+        let text = std::fs::read_to_string(&path).expect("read issuer.json");
+        let mut issuer: serde_json::Value = serde_json::from_str(&text).expect("parse issuer.json");
+        issuer["public_keys"]
+            .as_array_mut()
+            .expect("public_keys is a list")
+            .push(serde_json::Value::String(public_key_hex.to_string()));
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&issuer).expect("serialize issuer.json"),
+        )
+        .expect("write issuer.json without save_issuer");
+    }
+
+    fn plant_issuer_log_line(
+        kernel: &Kernel,
+        operation: &str,
+        note: String,
+        threshold_n: u32,
+        signers: &[(String, String)],
+    ) {
+        let previous = kernel
+            .store()
+            .last_nonempty_log_line()
+            .expect("read the previous line");
+        let mut planted = LogEvent {
+            operation: operation.to_string(),
+            timestamp: kernel.now(),
+            capability_id: None,
+            parent_capability_id: None,
+            instance_id: None,
+            revoke_identifier: None,
+            intent: None,
+            audience: None,
+            note: Some(note),
+            result: None,
+            challenge_nonce: None,
+            challenge_expires: None,
+            on_behalf_of: None,
+            killed_instance_ids: Vec::new(),
+            killed_capability_ids: Vec::new(),
+            previous_line_hash: String::new(),
+            line_hash: String::new(),
+            issuer_public_key_hex: signers[0].1.clone(),
+            issuer_signature_hex: String::new(),
+            threshold_n,
+            issuer_signatures: Vec::new(),
+        };
+        crate::log_chain::seal_log_event(&mut planted, previous.as_deref())
+            .expect("seal the planted line");
+        let message = crate::records::issuance_log_line_issuer_signature_message(&planted);
+        let signatures = crate::threshold::sign_message_with_member_secrets(signers, &message)
+            .expect("sign the planted line");
+        planted.issuer_signature_hex = signatures[0].signature_hex.clone();
+        if threshold_n > 1 {
+            planted.issuer_signatures = signatures;
+        }
+        kernel
+            .store()
+            .append_log_line(&serde_json::to_string(&planted).expect("serialize the line"))
+            .expect("raw-append the planted line");
+    }
+
+    fn issuer_secret_member(kernel: &Kernel) -> (String, String) {
+        let secret = kernel.store().load_secret().expect("load issuer.secret");
+        let public_key = crate::issuer_crypto::public_key_hexadecimal_from_secret(&secret)
+            .expect("derive the issuer public key");
+        (secret, public_key)
+    }
+
+    fn attacker_member() -> (String, String) {
+        let pair = crate::issuer_crypto::generate_module_lattice_key_pair()
+            .expect("generate an attacker key");
+        (pair.secret_key_hexadecimal, pair.public_key_hexadecimal)
+    }
+
+    #[test]
+    fn a_member_add_line_signed_below_the_log_threshold_adds_no_member() {
+        let (directory, kernel) = laboratory_kernel();
+        let (_custody, _outside) = add_outside_member_two(&kernel);
+        kernel.set_issuer_threshold(2).expect("set threshold_n 2");
+        let agent_type = laboratory_agent_type(&kernel, "payments", 3);
+        let stolen = Kernel::open(directory.path());
+        let (attacker_secret, attacker_public) = attacker_member();
+        std::fs::write(
+            stolen.store().member_secret_path(&attacker_public),
+            &attacker_secret,
+        )
+        .expect("plant an attacker member secret in the data directory");
+        plant_issuer_json_public_key(&stolen, &attacker_public);
+        plant_issuer_log_line(
+            &stolen,
+            "issuer_member_add",
+            format!("public_key={attacker_public}."),
+            1,
+            &[issuer_secret_member(&stolen)],
+        );
+        let stolen = Kernel::open(directory.path());
+        let issuer = stolen.store().load_issuer().expect("load the issuer");
+        assert!(!issuer.public_keys.contains(&attacker_public));
+        assert_eq!(issuer.signing_member_count(), 2);
+        let error = stolen
+            .verify_log_chain()
+            .expect_err("a line below the threshold in force must fail log verify");
+        assert!(
+            error.to_string().contains("threshold_n"),
+            "unexpected log verify error: {error}"
+        );
+        stolen
+            .birth_write(
+                &agent_type.id,
+                "laboratory".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments",
+                None,
+            )
+            .expect_err("birth without member two must stay refused");
+    }
+
+    #[test]
+    fn a_member_add_line_without_enough_member_signatures_adds_no_member() {
+        let (directory, kernel) = laboratory_kernel();
+        let (_custody, _outside) = add_outside_member_two(&kernel);
+        kernel.set_issuer_threshold(2).expect("set threshold_n 2");
+        let agent_type = laboratory_agent_type(&kernel, "payments", 3);
+        let stolen = Kernel::open(directory.path());
+        let attacker = attacker_member();
+        std::fs::write(stolen.store().member_secret_path(&attacker.1), &attacker.0)
+            .expect("plant an attacker member secret in the data directory");
+        plant_issuer_json_public_key(&stolen, &attacker.1);
+        plant_issuer_log_line(
+            &stolen,
+            "issuer_member_add",
+            format!("public_key={}.", attacker.1),
+            2,
+            &[issuer_secret_member(&stolen), attacker.clone()],
+        );
+        let stolen = Kernel::open(directory.path());
+        let issuer = stolen.store().load_issuer().expect("load the issuer");
+        assert!(!issuer.public_keys.contains(&attacker.1));
+        stolen
+            .verify_log_chain()
+            .expect_err("a line with one trusted signature at threshold_n 2 must fail");
+        stolen
+            .birth_write(
+                &agent_type.id,
+                "laboratory".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments",
+                None,
+            )
+            .expect_err("birth without member two must stay refused");
+    }
+
+    #[test]
+    fn a_member_add_line_signed_by_an_unknown_key_adds_no_member() {
+        let (directory, kernel) = laboratory_kernel();
+        let (instance, capability) = laboratory_capability(&kernel);
+        let attacker = attacker_member();
+        plant_issuer_json_public_key(&kernel, &attacker.1);
+        plant_issuer_log_line(
+            &kernel,
+            "issuer_member_add",
+            format!("public_key={}.", attacker.1),
+            1,
+            &[attacker.clone()],
+        );
+        let mut forged = kernel
+            .store()
+            .load_capability(&capability.id)
+            .expect("load the capability");
+        forged.issuer_public_key_hex = attacker.1.clone();
+        forged.issuer_signatures.clear();
+        forged.issuer_signature_hex = crate::issuer_crypto::sign_with_module_lattice_secret(
+            &attacker.0,
+            &crate::records::capability_issuer_signature_message(&forged),
+        )
+        .expect("sign the record with the attacker key");
+        write_capability_record_bypassing_save(&kernel, &forged);
+        let reopened = Kernel::open(directory.path());
+        let issuer = reopened.store().load_issuer().expect("load the issuer");
+        assert!(!issuer.public_keys.contains(&attacker.1));
+        assert!(
+            !crate::threshold::trusted_keys_for_record_threshold(&issuer, Utc::now())
+                .contains(&attacker.1)
+        );
+        reopened
+            .verify_capability(
+                &capability.id,
+                "payments",
+                "read",
+                Some(&holder_proof(&reopened, &instance)),
+                Some(&fresh_challenge(&reopened, &instance)),
+                Some("autonomous"),
+            )
+            .expect_err("a record signed only by a planted member must be refused");
+    }
+
+    #[test]
+    fn a_previous_issuer_key_only_in_issuer_json_is_not_trusted() {
+        let (directory, kernel) = laboratory_kernel();
+        let (_custody, _outside) = add_outside_member_two(&kernel);
+        kernel.set_issuer_threshold(2).expect("set threshold_n 2");
+        let attacker = attacker_member();
+        let path = kernel.store().issuer_path();
+        let text = std::fs::read_to_string(&path).expect("read issuer.json");
+        let mut issuer: serde_json::Value = serde_json::from_str(&text).expect("parse issuer.json");
+        issuer["previous_issuer_keys"] = serde_json::json!([
+            {"public_key_hex": attacker.1, "kill_date": "2099-01-01T00:00:00Z"}
+        ]);
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&issuer).expect("serialize issuer.json"),
+        )
+        .expect("write issuer.json without save_issuer");
+        let reopened = Kernel::open(directory.path());
+        let issuer = reopened.store().load_issuer().expect("load the issuer");
+        assert!(issuer
+            .previous_issuer_keys
+            .iter()
+            .all(|previous| previous.public_key_hex != attacker.1));
+        assert!(
+            !crate::threshold::trusted_keys_for_record_threshold(&issuer, Utc::now())
+                .contains(&attacker.1)
+        );
+    }
+
+    #[test]
+    fn a_rotate_line_that_does_not_rotate_the_current_key_adds_no_previous_key() {
+        let (directory, kernel) = laboratory_kernel();
+        let _ = laboratory_capability(&kernel);
+        let member_one = issuer_secret_member(&kernel);
+        let attacker = attacker_member();
+        plant_issuer_log_line(
+            &kernel,
+            "issuer_rotate",
+            format!(
+                "previous_public_key={} current_public_key={} kill_date=2099-01-01T00:00:00+00:00.",
+                attacker.1, member_one.1
+            ),
+            1,
+            &[member_one.clone()],
+        );
+        let reopened = Kernel::open(directory.path());
+        let issuer = reopened.store().load_issuer().expect("load the issuer");
+        assert_eq!(issuer.current_public_key_hex(), member_one.1);
+        assert!(issuer
+            .previous_issuer_keys
+            .iter()
+            .all(|previous| previous.public_key_hex != attacker.1));
+    }
+
+    #[test]
+    fn a_rotate_line_to_a_key_this_store_does_not_hold_changes_no_trust() {
+        let (directory, kernel) = laboratory_kernel();
+        let (_custody, _outside) = add_outside_member_two(&kernel);
+        let before = kernel.store().load_issuer().expect("load the issuer");
+        let member_one = issuer_secret_member(&kernel);
+        let attacker = attacker_member();
+        plant_issuer_log_line(
+            &kernel,
+            "issuer_rotate",
+            format!(
+                "previous_public_key={} current_public_key={} kill_date=2099-01-01T00:00:00+00:00.",
+                member_one.1, attacker.1
+            ),
+            1,
+            &[attacker.clone()],
+        );
+        plant_issuer_log_line(
+            &kernel,
+            "issuer_member_add",
+            format!("public_key={}.", attacker.1),
+            1,
+            &[attacker.clone()],
+        );
+        plant_issuer_json_public_key(&kernel, &attacker.1);
+        let reopened = Kernel::open(directory.path());
+        let issuer = reopened.store().load_issuer().expect("load the issuer");
+        assert_eq!(issuer.current_public_key_hex(), member_one.1);
+        assert_eq!(
+            issuer.trusted_signing_member_public_keys(),
+            before.trusted_signing_member_public_keys()
+        );
+        assert!(issuer.previous_issuer_keys.is_empty());
+        assert!(
+            !crate::threshold::trusted_keys_for_record_threshold(&issuer, Utc::now())
+                .contains(&attacker.1)
+        );
+    }
+
+    #[test]
+    fn an_honest_rotate_at_threshold_two_keeps_records_and_the_log_trusted() {
+        let (directory, kernel) = laboratory_kernel();
+        let (_custody, outside) = add_outside_member_two(&kernel);
+        kernel.set_issuer_threshold(2).expect("set threshold_n 2");
+        let (instance, capability) = laboratory_capability(&kernel);
+        let old_current = issuer_secret_member(&kernel).1;
+        kernel
+            .rotate_issuer_key(3600)
+            .expect("rotate with member two");
+        kernel
+            .verify_log_chain()
+            .expect("the log must verify after rotate");
+        let reopened = Kernel::open_with_member_secrets(directory.path(), vec![outside.clone()])
+            .expect("reopen with the member two secret");
+        let issuer = reopened.store().load_issuer().expect("load the issuer");
+        assert_ne!(issuer.current_public_key_hex(), old_current);
+        assert!(issuer
+            .previous_issuer_keys
+            .iter()
+            .any(|previous| previous.public_key_hex == old_current));
+        assert_eq!(issuer.signing_member_count(), 2);
+        reopened
+            .verify_capability(
+                &capability.id,
+                "payments",
+                "read",
+                Some(&holder_proof(&reopened, &instance)),
+                Some(&fresh_challenge(&reopened, &instance)),
+                Some("autonomous"),
+            )
+            .expect("a record re-signed by rotate must verify");
+        let agent_type = laboratory_agent_type(&reopened, "payments", 3);
+        reopened
+            .birth_write(
+                &agent_type.id,
+                "laboratory".to_string(),
+                BTreeMap::new(),
+                "read",
+                "payments",
+                None,
+            )
+            .expect("birth with the new key and member two must succeed");
+        reopened
+            .verify_log_chain()
+            .expect("the log must verify after a birth on the rotated key");
     }
 
     #[test]
