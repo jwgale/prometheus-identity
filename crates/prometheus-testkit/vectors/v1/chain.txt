@@ -1,0 +1,1 @@
+prometheus-chain|01capability00000000000000||0|issuer|false|issuer-public

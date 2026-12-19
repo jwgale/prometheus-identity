@@ -6,3 +6,9 @@ issuer.secret
 __pycache__/
 *.pyc
 *.pyo
+
+# Wave 0 golden fixtures include laboratory secret files so later builds
+# can open and verify the committed v1 data directory.
+!crates/prometheus-testkit/fixtures/
+!crates/prometheus-testkit/fixtures/**
+!crates/prometheus-testkit/fixtures/**/*.secret

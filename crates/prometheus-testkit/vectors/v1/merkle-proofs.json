@@ -1,0 +1,94 @@
+[
+  {
+    "leaf_count": 1,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "sibling_hashes": []
+  },
+  {
+    "leaf_count": 2,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "33b675636da5dcc86ec847b38c08fa49ff1cace9749931e0a5d4dfdbdedd808a",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"
+    ]
+  },
+  {
+    "leaf_count": 3,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "01e717e7fc0ab59378f7fbffd8eabf0e15151e3d8f995382085aac489786b23f",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "b12b2dacd4c9fa835387272ed79e51a5ac2d2a237fd3319a14af879728befa26"
+    ]
+  },
+  {
+    "leaf_count": 4,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "85df8945419d2b5038f7ac83ec1ec6b8267c40fdb3b1e56ff62f6676eb855e70",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "13656c83d841ea7de6ebf3a89e0038fea9526bd7f686f06f7a692343a8a32dca"
+    ]
+  },
+  {
+    "leaf_count": 5,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "09f2d5900a76f5175ba0d75ae58b644b7135ca31f40a0e1a9f5eaa496521c975",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "13656c83d841ea7de6ebf3a89e0038fea9526bd7f686f06f7a692343a8a32dca",
+      "89a421ff9625abf1c6506627d539bbba3475b3c62dc50e04902526f3b63cba18"
+    ]
+  },
+  {
+    "leaf_count": 6,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "89f973030472ea529a0ceb04b1ce2ecfc14f95ac67d6ba373c905e966da954c1",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "13656c83d841ea7de6ebf3a89e0038fea9526bd7f686f06f7a692343a8a32dca",
+      "1c7423b014a8960a4ac17b5f673d4fab05358d4245b4626915dfdf17448e92ba"
+    ]
+  },
+  {
+    "leaf_count": 7,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "4e701ca7e32cda7fafe3745adf33d2cd34ab4b165d2ed94a06f775ab9a3305a8",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "13656c83d841ea7de6ebf3a89e0038fea9526bd7f686f06f7a692343a8a32dca",
+      "156aab59f35764d26449216387bda8dcde6a141920bf68be44729bf39604d667"
+    ]
+  },
+  {
+    "leaf_count": 8,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "c27450cd3fd4df029145f3437ae9c381e0ae55e8400de06cb973005b36d7b222",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "13656c83d841ea7de6ebf3a89e0038fea9526bd7f686f06f7a692343a8a32dca",
+      "e0e2d0cec0ef7e8fc458e516dfde82890c183431a3f9efae9e4693fc23dfa36a"
+    ]
+  },
+  {
+    "leaf_count": 9,
+    "leaf_index": 0,
+    "line_hash": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "root": "98989689beae55235806da9ae68d4767e35a7895cc6737bd1e3850e1d0fbbd94",
+    "sibling_hashes": [
+      "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "13656c83d841ea7de6ebf3a89e0038fea9526bd7f686f06f7a692343a8a32dca",
+      "e0e2d0cec0ef7e8fc458e516dfde82890c183431a3f9efae9e4693fc23dfa36a",
+      "db4b18f1dcbd1b310d855669c7de390550801bf0e7373bc44e1646336eb3a301"
+    ]
+  }
+]

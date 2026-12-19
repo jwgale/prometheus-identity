@@ -1,0 +1,18 @@
+[package]
+name = "prometheus-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "The issuing Kernel (single writer): the five system calls and market commands."
+
+[dependencies]
+prometheus-core.workspace = true
+prometheus-crypto.workspace = true
+prometheus-wire.workspace = true
+prometheus-capability.workspace = true
+prometheus-wraps.workspace = true
+prometheus-store.workspace = true
+prometheus-verifier.workspace = true

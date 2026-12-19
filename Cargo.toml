@@ -1,49 +1,140 @@
-[package]
-name = "prometheus_identity"
+[workspace]
+resolver = "2"
+members = [
+    "crates/prometheus-core",
+    "crates/prometheus-crypto",
+    "crates/prometheus-wire",
+    "crates/prometheus-capability",
+    "crates/prometheus-wraps",
+    "crates/prometheus-store",
+    "crates/prometheus-verifier",
+    "crates/prometheus-kernel",
+    "crates/prometheus-sdk",
+    "crates/prometheus-net",
+    "crates/prometheus-cli",
+    "crates/prometheus-testkit",
+]
+# Plain `cargo build` and `cargo test` at the root keep covering everything, as today.
+default-members = [
+    ".",
+    "crates/prometheus-core",
+    "crates/prometheus-crypto",
+    "crates/prometheus-wire",
+    "crates/prometheus-capability",
+    "crates/prometheus-wraps",
+    "crates/prometheus-store",
+    "crates/prometheus-verifier",
+    "crates/prometheus-kernel",
+    "crates/prometheus-sdk",
+    "crates/prometheus-net",
+    "crates/prometheus-cli",
+    "crates/prometheus-testkit",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "Prometheus laboratory prototype for agent identity. This is not Sanctum product source of truth. This is not a Cyera product."
+rust-version = "1.85"
 license = "MIT"
 publish = false
 authors = ["Jason Gale / PolicyLab-2"]
+
+[workspace.dependencies]
+# Exactly today's versions and features. Wave 0 changes no registry versions.
+anyhow = "1"
+base64 = "0.22"
+biscuit-auth = "6.0"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2.2"
+fips204 = "0.4"
+hex = "0.4"
+rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring"] }
+rustls = { version = "=0.23.23", default-features = false, features = ["std", "tls12", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+time = "=0.3.41"
+ulid = { version = "1", features = ["serde"] }
+webpki-roots = "=0.26.8"
+x509-parser = "=0.16.0"
+prometheus-core = { path = "crates/prometheus-core" }
+prometheus-crypto = { path = "crates/prometheus-crypto" }
+prometheus-wire = { path = "crates/prometheus-wire" }
+prometheus-capability = { path = "crates/prometheus-capability" }
+prometheus-wraps = { path = "crates/prometheus-wraps" }
+prometheus-store = { path = "crates/prometheus-store" }
+prometheus-verifier = { path = "crates/prometheus-verifier" }
+prometheus-kernel = { path = "crates/prometheus-kernel" }
+prometheus-sdk = { path = "crates/prometheus-sdk" }
+prometheus-net = { path = "crates/prometheus-net" }
+prometheus-cli = { path = "crates/prometheus-cli" }
+prometheus-testkit = { path = "crates/prometheus-testkit" }
+
+[package]
+name = "prometheus_identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Prometheus laboratory prototype for agent identity. This is not Sanctum product source of truth. This is not a Cyera product."
 
 [lib]
 name = "prometheus_identity"
 path = "src/lib.rs"
 
+[[bin]]
+name = "prometheus"
+path = "src/main.rs"
+
 [dependencies]
-anyhow = "1"
-biscuit-auth = "6.0"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "2.2"
-hex = "0.4"
-sha2 = "0.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
+anyhow.workspace = true
+biscuit-auth.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 # Pinned so the dependency graph compiles on rustc 1.85.
-time = "=0.3.41"
-ulid = { version = "1", features = ["serde"] }
-fips204 = "0.4"
+time.workspace = true
+ulid.workspace = true
+fips204.workspace = true
 # Laboratory X.509-SVID wrap of present. This is not SPIRE.
 # The certificate is signed with the laboratory Ed25519 envelope key.
 # Module-Lattice Digital Signature Algorithm in X.509 is not used tonight.
 # The identity root stays Module-Lattice. Pin versions. Do not upgrade the whole graph.
-rcgen = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring"] }
-x509-parser = "=0.16.0"
+rcgen.workspace = true
+x509-parser.workspace = true
 # Laboratory Workload Identity Token (typed JSON Web Token) and Content-Digest.
 # This is a WIMSE on-ramp artifact. This is not a sixth identity record.
-base64 = "0.22"
+base64.workspace = true
 # Laboratory runtime TLS client for https://check.prestigeworldwide.digital only.
 # Loopback stays raw HTTP. This crate does not add a TLS server.
 # Pin versions so the graph compiles on rustc 1.85. Do not upgrade the whole graph.
-rustls = { version = "=0.23.23", default-features = false, features = ["std", "tls12", "ring"] }
-webpki-roots = "=0.26.8"
+rustls.workspace = true
+webpki-roots.workspace = true
+# Wave 0 workspace members. The facade still owns src/; extraction is Phase 1.
+prometheus-core.workspace = true
+prometheus-crypto.workspace = true
+prometheus-wire.workspace = true
+prometheus-capability.workspace = true
+prometheus-wraps.workspace = true
+prometheus-store.workspace = true
+prometheus-verifier.workspace = true
+prometheus-kernel.workspace = true
+prometheus-sdk.workspace = true
+prometheus-net.workspace = true
+prometheus-cli.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
-
-[[bin]]
-name = "prometheus"
-path = "src/main.rs"
+chrono.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+prometheus-testkit.workspace = true

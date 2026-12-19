@@ -1,0 +1,1 @@
+prometheus-decision-receipt|01instance-child0000000000|01capability-child00000000|read|payments|autonomous|allowed||nonce-one|2026-08-19T07:51:00Z|{"operation":"check"}|ancestor_instance_ids|01instance0000000000000000|ancestor_capability_ids|01capability00000000000000

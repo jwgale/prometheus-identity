@@ -305,12 +305,24 @@ impl Issuer {
     }
 
     /// Keys this store trusts for receipt verify at `now`.
-    /// Current key: always, if present.
+    /// Current key: only when it is also on `public_keys` (secret-anchored after
+    /// `load_issuer`) or on the accept list. An unsigned planted `current_public_key`
+    /// that is not accept-listed is not a live verify key. Check-only stores pin
+    /// trust through `accepted_issuer_public_keys` and may omit `issuer.secret`.
     /// Previous key: only when now is before kill_date.
     /// This is an accept list. This is not a global name system. This is not SPIFFE federation.
     pub fn accepted_issuer_public_keys_for_verify_at(&self, now: DateTime<Utc>) -> Vec<String> {
         let mut keys = Vec::new();
-        Self::push_unique_public_key(&mut keys, &self.current_public_key_hex());
+        let current = self.current_public_key_hex();
+        let current_is_live = !current.is_empty()
+            && (self.public_keys.iter().any(|key| key.trim() == current)
+                || self
+                    .accepted_issuer_public_keys
+                    .iter()
+                    .any(|key| key.trim() == current));
+        if current_is_live {
+            Self::push_unique_public_key(&mut keys, &current);
+        }
         for key in &self.public_keys {
             Self::push_unique_public_key(&mut keys, key);
         }

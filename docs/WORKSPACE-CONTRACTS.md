@@ -3,15 +3,15 @@
 Cargo workspace segmentation, frozen interface contracts, and the multi-agent execution roadmap.
 
 - **Status:** proposal for Jason Gale's review, companion to [`ARCHITECTURE-PLAN.md`](ARCHITECTURE-PLAN.md). Section references such as "plan 6.5" point there.
-- **Code baseline:** `main` at `3a9c2a4`, one package `prometheus_identity` with 57,713 lines in `src/`. All 593 tests pass with `cargo +1.85.0 test`.
-- **Purpose:** let several coding agents extract and build crates in parallel without merge conflicts and without changing behavior, with the 593 tests as the non-regression harness.
+- **Code baseline:** `main` at `2c7d7ff` (PR #3, Phase 0a). One facade package `prometheus_identity`. All 604 tests pass with `cargo +1.85.0 test`. Prior documentation baseline was `3a9c2a4` / 593 tests.
+- **Purpose:** let several coding agents extract and build crates in parallel without merge conflicts and without changing behavior, with the 604 tests (and Wave 0 additions) as the non-regression harness. The live floor is `tests/BASELINE_TEST_COUNT`.
 
 ---
 
 ## 1. Rules of engagement
 
 1. **Phase 1 moves code. It does not change behavior.**
-   - Every public item that exists at `3a9c2a4` keeps its path under `prometheus_identity::` (the facade, section 4.11) until Phase 1 ends.
+   - Every public item that exists at `2c7d7ff` keeps its path under `prometheus_identity::` (the facade, section 4.11) until Phase 1 ends.
    - Error variants and error text stay identical, because the tests assert on substrings.
    - Signed bytes, hashed bytes, and file layouts stay identical.
 2. **Each workstream owns paths exclusively.** A workstream edits only the crate directory and the `src/` shim files assigned to it in section 8. Shared files (root `Cargo.toml`, `src/lib.rs`, `.github/`, `Cargo.lock`) belong to Phase 0 and to contract-change PRs.
@@ -29,7 +29,7 @@ Every constraint below is something the split must not break.
 
 | Constraint | Fact | Consequence |
 |---|---|---|
-| Toolchain | `Cargo.toml` says the graph is pinned to build on rustc 1.85. `Cargo.lock` holds `clap 4.6.6`, whose manifest needs edition 2024 support, so rustc 1.83 cannot even parse it. CI uses unpinned `stable`. No `rust-toolchain.toml` exists. | Phase 0 adds `rust-toolchain.toml` (1.85.0) and `rust-version = "1.85"`. CI tests both 1.85 and stable. |
+| Toolchain | `rust-toolchain.toml` pins `1.85.0`. `Cargo.toml` has `rust-version = "1.85"`. `Cargo.lock` holds `clap 4.6.6`, whose manifest needs edition 2024 support, so rustc 1.83 cannot even parse it. | CI tests both `1.85.0` and `stable`. |
 | Edition | 2021 | Stay on 2021. Changing editions is not part of this work. |
 | Binary name and path | `scripts/*.sh` run `cargo build` and then `target/debug/prometheus` (30 call sites) or `target/release/prometheus` (11 call sites). `BROWSER-WALK.md` uses `cargo run --release -- …`. | The root package keeps a `[[bin]] name = "prometheus"`. `default-members` must cover it. |
 | Library paths | `src/main.rs` imports `prometheus_identity::…`. Tests import `crate::…`. | The facade keeps every module name: `act_bundle`, `error`, `holder_sign`, `host`, `interface`, `issuer_crypto`, `kernel`, `kill_bundle`, `log_chain`, `log_proof`, `log_tree_head`, `operator_page`, `presentation`, `records`, `runtime_check`, `seal_bundle`, `store`, `svid`, `threshold`, `tokens`, `wimse`. It also keeps the root re-exports in `src/lib.rs`. |
@@ -376,9 +376,17 @@ impl IssuerState {
     /// Start from a pinned genesis: the initial current key and the envelope key from init.
     pub fn genesis(initial_public_key_hex: &str, envelope_public_key_hex: &str) -> Self;
     /// Verify `line` under the trust set and threshold in force BEFORE it, then apply it.
-    /// Refuse when: previous_line_hash does not chain; declared_threshold_n != self.threshold_n();
-    /// fewer than threshold_n distinct trusted signatures; threshold_n or verify_threshold_n would
-    /// decrease; a seal or previous-key kill date would move later. This closes plan F1.
+    /// v1 (frozen, `IssuerKeyHistory::replay_line` today): declared_threshold_n must be >=
+    /// the replayed threshold (never decrease). The line must carry at least that many
+    /// distinct trusted signatures. After it counts, the replayed threshold becomes the
+    /// declared value. Operators raise n by writing an `issuer_threshold` line that
+    /// *declares the new n* and is signed at that n.
+    /// Proposed Phase 2 / v2 encoding: declared_threshold_n != self.threshold_n() is
+    /// refused on ordinary lines; EventKind::IssuerThreshold is the only way to raise n.
+    /// v1 logs do not work that way. Do not change v1 replay to equality.
+    /// Also refuse when: previous_line_hash does not chain; fewer than declared_threshold_n
+    /// distinct trusted signatures; threshold_n or verify_threshold_n would decrease;
+    /// a seal or previous-key kill date would move later. This closes plan F1.
     pub fn apply(&mut self, line: &RawLine<'_>, verifier: &dyn SignatureVerifier) -> Result<()>;
     pub fn trust_set_at(&self, now: Timestamp) -> TrustSet;
     pub fn threshold_n(&self) -> u32;
@@ -895,7 +903,7 @@ Enforcement:
 
 ## 6. File-by-file migration map
 
-"Wave" refers to section 8.3. Line counts are production lines, excluding tests, at `3a9c2a4`.
+"Wave" refers to section 8.3. Line counts are production lines, excluding tests, at `3a9c2a4` (the original split-planning snapshot). Behavior and tests re-baseline at `2c7d7ff`.
 
 | `src/` file (prod lines) | Goes to | Wave | Notes |
 |---|---|---|---|
@@ -930,13 +938,13 @@ Enforcement:
 |---|---|---|
 | Format | `cargo fmt --all -- --check` | Any formatting difference |
 | Tests on 1.85 and on stable | `cargo +1.85.0 test --workspace --locked` and the same on `stable` | Any test fails |
-| Test count | `cargo test --workspace -- --list` counted against `tests/BASELINE_TEST_COUNT`. Starts at 593 plus Phase 0a's new tests; may only rise. | The count drops |
+| Test count | `cargo test --workspace -- --list` counted against `tests/BASELINE_TEST_COUNT`. Starts at 604 (`2c7d7ff` / Phase 0a) plus Wave 0 additions; may only rise. | The count drops |
 | Golden vectors | `prometheus-testkit` compares freshly computed bytes with committed files (section 7.5) | Any byte differs |
 | Artifact corpus | Every historical artifact under `see-walk/` still parses, and its signed bytes still verify against the key embedded in it, ignoring expiry | Any artifact stops verifying |
 | Dependency edges | `cargo metadata` compared with the table in section 5 | An edge is not on the allowed list |
 | Proofs | Kani job, added in Phase 3, time-boxed; does not gate before Phase 3 | A harness fails |
 
-### 7.2 Where the 593 tests live after the split
+### 7.2 Where the 604 tests live after the split
 
 | Today | Count | After the split |
 |---|---|---|
@@ -972,7 +980,9 @@ Until a test can reach its final crate, it stays in its facade shim's `#[cfg(tes
 | `Kernel::verifier_challenge_count` | `#[cfg(test)] pub(crate)` | Stays crate-private inside `prometheus-kernel`. Its tests live there. |
 | `laboratory_kernel`, `holder_proof`, `fresh_challenge`, `laboratory_agent_type`, `laboratory_capability` (private copies in the `svid.rs` and `wimse.rs` test modules, with similar helpers in `kernel.rs` and `host.rs` tests) | Private copies | One copy in `prometheus-kernel::fixtures` behind `#[cfg(any(test, feature = "test-fixtures"))]`. `prometheus-testkit` enables the feature for crates above the kernel. |
 
-### 7.5 Golden vectors (Phase 0 generates them from `3a9c2a4` behavior)
+### 7.5 Golden vectors (Phase 0 generates them from `2c7d7ff` behavior)
+
+Committed under `crates/prometheus-testkit/vectors/v1/` and `crates/prometheus-testkit/fixtures/v1-data/`. Regenerating requires `GENERATE_GOLDEN=1 cargo test -p prometheus_identity --test golden_vectors`. The bytes are the `2c7d7ff` v1 concatenations, hashes, well-known documents, and one initialized data directory. Later crates must not change them.
 
 - Each v1 signed concatenation, for fixed inputs: agent type, instance, capability, chain, log line, presentation (with and without envelope key and ancestors), receipt (with and without ancestors), tree head, holder challenge, and verifier challenge.
 - `line_hash_content` and `line_hash` for one of each `LogEvent` shape, including historical lines without cascade fields and with `threshold_n` omitted.
@@ -988,7 +998,7 @@ Until a test can reach its final crate, it stays in its facade shim's `#[cfg(tes
 
 ### 8.1 Phase 0a: hot fixes, single agent, before the split
 
-A small code PR against today's single crate. It needs Jason's approval as decision D1 in the plan.
+**Complete** as PR #3 at `2c7d7ff` (604 tests). Decision D1 is yes. Wave 0 closes the remaining post-merge audit gaps listed in the Wave 0 PR.
 
 | Fix | Change | New regression tests |
 |---|---|---|
@@ -996,7 +1006,7 @@ A small code PR against today's single crate. It needs Jason's approval as decis
 | F2 | Clamp a child's instance and capability expiry to both parent expiries. Refuse a spawn from an expired parent capability. | Child born near the parent's expiry dies with the parent. |
 | F3 | Require the safe-label alphabet (`require_safe_label`) for `owner` and `attenuated_by` at write. At verify, refuse the pipe delimiter (`\|`) in those fields (the full alphabet at verify could strand existing records, so check standing data-a first). | Two records cannot share a signed message. |
 
-Exit: 593 existing tests plus the new ones pass, and no existing signed bytes change.
+Exit: 593 existing tests plus the new ones pass, and no existing signed bytes change. Landed at 604 tests.
 
 ### 8.2 Phase 0: lock the workspace and the contracts, single agent
 
@@ -1004,7 +1014,7 @@ Deliverables:
 
 1. `rust-toolchain.toml` (1.85.0 with `rustfmt`), `rust-version = "1.85"`, and the workspace manifest from section 4.1 with today's pins.
 2. Twelve crate skeletons with `Cargo.toml` dependency edges from section 5 and crate-level docs.
-3. Seed `prometheus-core` with the cross-boundary types: `records.rs` and `error.rs` whole, plus the type and message parts of `presentation.rs`, `log_tree_head.rs`, `log_proof.rs`, `kernel.rs` (`DecisionReceipt`, `CheckDecision`), and `tokens.rs` (`TokenFacts`, challenge and receipt messages).
+3. Seed `prometheus-core` with a compiling `no_std` + `alloc` skeleton (`WAVE0_CORE`). Production types stay in the facade until Wave 1. Moving `records.rs` / `error.rs` / message types into core is Wave 1 (W1), not Wave 0, so the root crate remains the compatibility layer.
 4. Seed `prometheus-wire::names` with the three protocol constants and point `host.rs` and `runtime_check.rs` at them, which removes the `host.rs` ↔ `runtime_check.rs` cycle.
 5. Add the new trait modules (`crypto`, `ports`, `decision`, `replay` signatures), unused for now.
 6. Keep each `src/*.rs` file as the facade entry for its module (section 4.11). Files whose items moved in Phase 0 re-export them; every other file stays as it is until its Phase 1 workstream moves it. `src/lib.rs` keeps every `pub mod` line.
@@ -1096,10 +1106,16 @@ Caveats from the brief that bind specific workstreams (plan 7.9):
 
 | Question | Owner | Blocks |
 |---|---|---|
-| Does Jason approve Phase 0a (F1 to F3) before the split? | Jason | Phase 0 baseline count |
-| Can `prometheus-core` be `no_std` with `chrono` and `serde_json` limited to their `alloc` features, or does it keep `std` until Phase 3? | Phase 0 agent | Nothing; Phase 0 records the answer |
+| Does Jason approve Phase 0a (F1 to F3) before the split? | **Yes.** Merged as PR #3 at `2c7d7ff` (604 tests). | — |
+| Can `prometheus-core` be `no_std` with `chrono` and `serde_json` limited to their `alloc` features, or does it keep `std` until Phase 3? | Wave 0 records: the crate is `no_std` + `alloc` as an empty skeleton. `chrono` / `serde_json` stay in the facade until Wave 1 moves types. | Wave 1 W1 |
 | Do the new crate versions in plan 7.8 build on rustc 1.85, the stated minimum supported version? | N1 and N6 agents | N1, N6 |
 | What are `aws-lc-rs` build prerequisites for the `fips` feature in CI? | N1 agent | N1 |
 | Does `draft-ietf-wimse-workload-creds-03` accept a thumbprint-only `cnf`? | N6 agent | Naming the v2 WIT "WIMSE" or a Prometheus profile |
 | What are SanctumAI's proxy-vault integration points? (Not in this repository.) | Jason / Sanctum | N7 vault adapter |
 | Does kill get a 1-of-n threshold (plan decision D6)? | Jason | N3 automated kill |
+
+---
+
+## Contract changes
+
+- **Wave 0 (this PR):** workspace skeletons, `rust-toolchain.toml` 1.85.0, CI on 1.85.0 and stable, golden vectors from `2c7d7ff`, `prometheus-core` `no_std`+`alloc` skeleton (types stay in the facade). v1 declared-threshold is `>=` then adopt declared n; Phase 2 equality is a v2 encoding. Write-side `owner` / `attenuated_by` use the safe-label alphabet `[A-Za-z0-9_./-]`; verify still refuses only `|`. Issuing stores fail closed without `issuer.secret`; check-only stores may omit it and pin via the accept list. Unsigned log lines cannot raise `threshold_n` / `verify_threshold_n` floors. Decision-receipt sign and verify refuse `|` in pipe-joined fields (including `reason`).

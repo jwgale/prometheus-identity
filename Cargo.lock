@@ -967,6 +967,129 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-capability"
+version = "0.1.0"
+dependencies = [
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-wire",
+]
+
+[[package]]
+name = "prometheus-cli"
+version = "0.1.0"
+dependencies = [
+ "prometheus-capability",
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-kernel",
+ "prometheus-net",
+ "prometheus-sdk",
+ "prometheus-store",
+ "prometheus-verifier",
+ "prometheus-wire",
+ "prometheus-wraps",
+]
+
+[[package]]
+name = "prometheus-core"
+version = "0.1.0"
+
+[[package]]
+name = "prometheus-crypto"
+version = "0.1.0"
+dependencies = [
+ "prometheus-core",
+]
+
+[[package]]
+name = "prometheus-kernel"
+version = "0.1.0"
+dependencies = [
+ "prometheus-capability",
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-store",
+ "prometheus-verifier",
+ "prometheus-wire",
+ "prometheus-wraps",
+]
+
+[[package]]
+name = "prometheus-net"
+version = "0.1.0"
+dependencies = [
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-kernel",
+ "prometheus-sdk",
+ "prometheus-verifier",
+ "prometheus-wire",
+]
+
+[[package]]
+name = "prometheus-sdk"
+version = "0.1.0"
+dependencies = [
+ "prometheus-capability",
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-verifier",
+ "prometheus-wire",
+ "prometheus-wraps",
+]
+
+[[package]]
+name = "prometheus-store"
+version = "0.1.0"
+dependencies = [
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-wire",
+]
+
+[[package]]
+name = "prometheus-testkit"
+version = "0.1.0"
+dependencies = [
+ "prometheus-capability",
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-kernel",
+ "prometheus-store",
+ "prometheus-verifier",
+ "prometheus-wire",
+ "prometheus-wraps",
+]
+
+[[package]]
+name = "prometheus-verifier"
+version = "0.1.0"
+dependencies = [
+ "prometheus-capability",
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-wire",
+ "prometheus-wraps",
+]
+
+[[package]]
+name = "prometheus-wire"
+version = "0.1.0"
+dependencies = [
+ "prometheus-core",
+]
+
+[[package]]
+name = "prometheus-wraps"
+version = "0.1.0"
+dependencies = [
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-wire",
+]
+
+[[package]]
 name = "prometheus_identity"
 version = "0.1.0"
 dependencies = [
@@ -978,6 +1101,18 @@ dependencies = [
  "ed25519-dalek",
  "fips204",
  "hex",
+ "prometheus-capability",
+ "prometheus-cli",
+ "prometheus-core",
+ "prometheus-crypto",
+ "prometheus-kernel",
+ "prometheus-net",
+ "prometheus-sdk",
+ "prometheus-store",
+ "prometheus-testkit",
+ "prometheus-verifier",
+ "prometheus-wire",
+ "prometheus-wraps",
  "rcgen",
  "rustls",
  "serde",

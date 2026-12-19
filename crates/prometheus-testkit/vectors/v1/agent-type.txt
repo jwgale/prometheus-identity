@@ -1,0 +1,1 @@
+prometheus-agent-type|01agenttype000000000000000|laboratory|read,read/limited|payments|3|lab-ml-dsa-65-hybrid-biscuit-ed25519|3600|issuer-public
