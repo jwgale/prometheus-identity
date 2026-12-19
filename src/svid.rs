@@ -38,8 +38,9 @@ use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, IsCa, KeyPair};
 use sha2::{Digest, Sha256};
-use x509_parser::extensions::GeneralName;
+use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::pem::parse_x509_pem;
+use x509_parser::x509::X509Version;
 
 /// Trust domain for the laboratory wrap. This is not a global name system.
 pub const LABORATORY_SPIFFE_TRUST_DOMAIN: &str = "prometheus.laboratory";
@@ -116,6 +117,8 @@ pub fn emit_laboratory_x509_svid(
         uris: vec![uri],
         common_name: None,
         mark_san_critical: true,
+        is_ca: IsCa::ExplicitNoCa,
+        extra_extensions: Vec::new(),
     })
 }
 
@@ -157,6 +160,10 @@ pub fn require_laboratory_x509_svid(
         ))
     })?;
 
+    require_x509_v3(&certificate)?;
+    require_matching_signature_algorithms(&certificate)?;
+    require_known_critical_extensions(&certificate)?;
+    require_basic_constraints_ca_false(&certificate)?;
     refuse_subject_distinguished_name(&certificate, &presentation.instance_id)?;
     let uri = require_exactly_one_critical_uri_san(&certificate)?;
     require_bound_spiffe_uri(&uri, presentation_document_bytes, &presentation.instance_id)?;
@@ -173,6 +180,8 @@ struct EmitSpec<'a> {
     uris: Vec<String>,
     common_name: Option<String>,
     mark_san_critical: bool,
+    is_ca: IsCa,
+    extra_extensions: Vec<CustomExtension>,
 }
 
 fn emit_certificate_pem(spec: EmitSpec<'_>) -> Result<String> {
@@ -185,7 +194,8 @@ fn emit_certificate_pem(spec: EmitSpec<'_>) -> Result<String> {
             .push(DnType::CommonName, common_name);
     }
     params.subject_alt_names.clear();
-    params.is_ca = IsCa::NoCa;
+    // ExplicitNoCa emits BasicConstraints CA:FALSE. NoCa omits the extension.
+    params.is_ca = spec.is_ca;
     params.key_usages.clear();
     params.extended_key_usages.clear();
     params.use_authority_key_identifier_extension = false;
@@ -198,6 +208,7 @@ fn emit_certificate_pem(spec: EmitSpec<'_>) -> Result<String> {
     );
     san.set_criticality(spec.mark_san_critical);
     params.custom_extensions.push(san);
+    params.custom_extensions.extend(spec.extra_extensions);
     let certificate = params.self_signed(&key_pair).map_err(|error| {
         Error::denied(format!(
             "The laboratory X.509-SVID wrap could not be signed with the laboratory Ed25519 envelope key: {error}. Module-Lattice Digital Signature Algorithm in X.509 is not used tonight. The identity root stays Module-Lattice Digital Signature Algorithm. The check fails closed."
@@ -406,15 +417,97 @@ fn require_bound_spiffe_uri(
     Ok(())
 }
 
+fn require_x509_v3(certificate: &x509_parser::certificate::X509Certificate<'_>) -> Result<()> {
+    if certificate.version() != X509Version::V3 {
+        return Err(Error::denied(
+            "The X.509-SVID must be an X.509 version 3 certificate. The check fails closed.",
+        ));
+    }
+    Ok(())
+}
+
+fn require_matching_signature_algorithms(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<()> {
+    let outer = certificate.signature_algorithm.algorithm.to_id_string();
+    let inner = certificate
+        .tbs_certificate
+        .signature
+        .algorithm
+        .to_id_string();
+    if outer != inner {
+        return Err(Error::denied(
+            "The X.509-SVID TBS signature algorithm does not match the outer signature algorithm. The check fails closed.",
+        ));
+    }
+    Ok(())
+}
+
+fn require_known_critical_extensions(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<()> {
+    for extension in certificate.extensions() {
+        if !extension.critical {
+            continue;
+        }
+        match extension.parsed_extension() {
+            ParsedExtension::SubjectAlternativeName(_) | ParsedExtension::BasicConstraints(_) => {}
+            ParsedExtension::UnsupportedExtension { oid } => {
+                return Err(Error::denied(format!(
+                    "The X.509-SVID has an unknown critical extension ({oid}). The check fails closed."
+                )));
+            }
+            other => {
+                return Err(Error::denied(format!(
+                    "The X.509-SVID has an unknown critical extension ({other:?}). The check fails closed."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_basic_constraints_ca_false(
+    certificate: &x509_parser::certificate::X509Certificate<'_>,
+) -> Result<()> {
+    let extension = certificate
+        .basic_constraints()
+        .map_err(|error| {
+            Error::denied(format!(
+                "The X.509-SVID BasicConstraints extension did not parse: {error}. The check fails closed."
+            ))
+        })?
+        .ok_or_else(|| {
+            Error::denied(
+                "The X.509-SVID is missing BasicConstraints CA:FALSE. The wrap is not a CA certificate. The check fails closed.",
+            )
+        })?;
+    if extension.value.ca {
+        return Err(Error::denied(
+            "The X.509-SVID BasicConstraints CA flag must be FALSE. A CA wrap is refused. The check fails closed.",
+        ));
+    }
+    Ok(())
+}
+
 fn require_not_after_not_past_expiry(
     certificate: &x509_parser::certificate::X509Certificate<'_>,
     presentation: &Presentation,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    let not_before_timestamp = certificate.validity().not_before.timestamp();
+    let not_before = DateTime::<Utc>::from_timestamp(not_before_timestamp, 0).ok_or_else(|| {
+        Error::denied("The X.509-SVID NotBefore value is not a valid time. The check fails closed.")
+    })?;
     let not_after_timestamp = certificate.validity().not_after.timestamp();
     let not_after = DateTime::<Utc>::from_timestamp(not_after_timestamp, 0).ok_or_else(|| {
         Error::denied("The X.509-SVID NotAfter value is not a valid time. The check fails closed.")
     })?;
+    if now < not_before {
+        return Err(Error::denied(
+            "The X.509-SVID wrap is not yet valid. Now is before NotBefore. The check fails closed.",
+        ));
+    }
     if not_after > presentation.expires_at {
         return Err(Error::denied(
             "The X.509-SVID NotAfter is after the presentation expires_at. Short life is not kill. NotAfter must be the presentation expires_at or earlier. The check fails closed.",
@@ -498,6 +591,8 @@ pub(crate) fn emit_illegal_laboratory_x509_svid(
         uris,
         common_name,
         mark_san_critical: true,
+        is_ca: IsCa::ExplicitNoCa,
+        extra_extensions: Vec::new(),
     })
 }
 
@@ -1177,6 +1272,150 @@ mod tests {
         assert!(
             !text.contains("kill"),
             "this refuse is a missing envelope-key bind, not kill: {error}"
+        );
+    }
+
+    #[test]
+    fn laboratory_svid_is_v3_not_yet_ca_and_matches_inner_and_outer_signature_algorithms() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_x509_svid(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live wrap");
+        let (_remainder, parsed) =
+            parse_x509_pem(artifact.certificate_pem.as_bytes()).expect("parse PEM");
+        let certificate = parsed.parse_x509().expect("parse certificate");
+        assert_eq!(certificate.version(), X509Version::V3);
+        let constraints = certificate
+            .basic_constraints()
+            .expect("parse BasicConstraints")
+            .expect("laboratory wraps must emit BasicConstraints CA:FALSE");
+        assert!(
+            !constraints.value.ca,
+            "laboratory X.509-SVID wraps must set CA:FALSE"
+        );
+        assert_eq!(
+            certificate.signature_algorithm.algorithm.to_id_string(),
+            certificate
+                .tbs_certificate
+                .signature
+                .algorithm
+                .to_id_string()
+        );
+        kernel
+            .verify_x509_svid(
+                &artifact.certificate_pem,
+                artifact.presentation_json.as_bytes(),
+            )
+            .expect("a self-issued laboratory wrap with CA:FALSE must verify");
+    }
+
+    #[test]
+    fn a_not_before_in_the_future_is_refused() {
+        let (_directory, kernel) = laboratory_kernel();
+        let start = Utc::now();
+        kernel.set_now_for_test(start);
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_x509_svid(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live wrap");
+        let future_not_before = artifact.presentation.presented_at + Duration::seconds(30);
+        let future_not_after = artifact.presentation.expires_at;
+        assert!(
+            future_not_before < future_not_after,
+            "this case needs a non-empty future window"
+        );
+        let illegal = emit_illegal_laboratory_x509_svid(
+            &envelope_secret(&kernel),
+            future_not_before,
+            future_not_after,
+            vec![artifact.spiffe_uri.clone()],
+            None,
+        )
+        .expect("emit a wrap whose NotBefore is in the future");
+        let error = kernel
+            .verify_x509_svid(&illegal, artifact.presentation_json.as_bytes())
+            .expect_err("NotBefore in the future must fail closed");
+        let text = error.to_string();
+        assert!(
+            text.contains("NotBefore") || text.contains("not yet valid"),
+            "unexpected future-NotBefore error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_ca_true_wrap_is_refused() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_x509_svid(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live wrap");
+        let illegal = emit_certificate_pem(EmitSpec {
+            envelope_secret_hex: &envelope_secret(&kernel),
+            presented_at: artifact.presentation.presented_at,
+            not_after: artifact.presentation.expires_at,
+            uris: vec![artifact.spiffe_uri.clone()],
+            common_name: None,
+            mark_san_critical: true,
+            is_ca: IsCa::Ca(rcgen::BasicConstraints::Unconstrained),
+            extra_extensions: Vec::new(),
+        })
+        .expect("emit a CA:TRUE wrap");
+        let error = kernel
+            .verify_x509_svid(&illegal, artifact.presentation_json.as_bytes())
+            .expect_err("BasicConstraints CA:TRUE must fail closed");
+        assert!(
+            error.to_string().contains("CA"),
+            "unexpected CA:TRUE error: {error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_critical_extension_is_refused() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_x509_svid(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live wrap");
+        let mut unknown = CustomExtension::from_oid_content(&[1, 2, 3, 4, 5], vec![0x05, 0x00]);
+        unknown.set_criticality(true);
+        let illegal = emit_certificate_pem(EmitSpec {
+            envelope_secret_hex: &envelope_secret(&kernel),
+            presented_at: artifact.presentation.presented_at,
+            not_after: artifact.presentation.expires_at,
+            uris: vec![artifact.spiffe_uri.clone()],
+            common_name: None,
+            mark_san_critical: true,
+            is_ca: IsCa::ExplicitNoCa,
+            extra_extensions: vec![unknown],
+        })
+        .expect("emit a wrap with an unknown critical extension");
+        let error = kernel
+            .verify_x509_svid(&illegal, artifact.presentation_json.as_bytes())
+            .expect_err("an unknown critical extension must fail closed");
+        assert!(
+            error.to_string().contains("unknown critical extension"),
+            "unexpected unknown-critical-extension error: {error}"
         );
     }
 }

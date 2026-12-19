@@ -15,7 +15,11 @@
 //! `alg` is `EdDSA`. The token is signed with the laboratory Ed25519 envelope
 //! key. Confirmation `cnf.jwk` is that same envelope public key. Do not mint
 //! a second identity key. The token is not a bearer token. Short token life
-//! is not kill.
+//! is not kill. Laboratory issuance sets `iss` to
+//! `wimse://prometheus.laboratory` and `iat` to the presentation `presented_at`
+//! timestamp. Verification requires that issuer and a not-yet-valid `iat`.
+//! Laboratory tokens do not include `aud`. Verification does not require or
+//! enforce audience.
 //!
 //! The present bytes are the request body. `Content-Digest` (sha-256) binds
 //! those bytes. Verify refuses a swapped body. This slice verifies the token,
@@ -72,6 +76,9 @@ pub const LABORATORY_WIMSE_CHECK_PATH: &str = "/check-wimse";
 
 /// Typed JSON Web Token header type for a Workload Identity Token.
 pub const LABORATORY_WIT_TYP: &str = "wit+jwt";
+
+/// Laboratory Workload Identity Token issuer. Verification requires this `iss`.
+pub const LABORATORY_WIT_ISSUER: &str = "wimse://prometheus.laboratory";
 
 /// Bound Uniform Resource Identifier for the token subject.
 pub fn bound_wimse_uri(presentation_document_bytes: &[u8]) -> String {
@@ -417,7 +424,7 @@ fn sign_workload_identity_token(spec: SignSpec<'_>) -> Result<String> {
     });
     let payload = json!({
         "sub": spec.sub,
-        "iss": format!("wimse://{LABORATORY_WIMSE_TRUST_DOMAIN}"),
+        "iss": LABORATORY_WIT_ISSUER,
         "iat": spec.presented_at.timestamp(),
         "exp": spec.not_after.timestamp(),
         "cnf": {
@@ -515,6 +522,7 @@ fn require_workload_identity_token(
         &signature_bytes,
         laboratory_envelope_public_key_hex,
     )?;
+    require_token_issuer(&payload)?;
     require_token_time(&payload, now, presentation_expires_at)?;
     let sub = json_string_field(&payload, "sub")?;
     refuse_instance_shaped_identifier(&sub, "")?;
@@ -576,6 +584,16 @@ fn require_ed25519_compact_signature(
     Ok(())
 }
 
+fn require_token_issuer(payload: &Value) -> Result<()> {
+    let iss = json_string_field(payload, "iss")?;
+    if iss != LABORATORY_WIT_ISSUER {
+        return Err(Error::denied(
+            "The Workload Identity Token iss must be wimse://prometheus.laboratory. The check fails closed.",
+        ));
+    }
+    Ok(())
+}
+
 fn require_token_time(
     payload: &Value,
     now: DateTime<Utc>,
@@ -587,6 +605,22 @@ fn require_token_time(
             "The Workload Identity Token exp value is not a valid time. The check fails closed.",
         )
     })?;
+    let iat = json_unix_field(payload, "iat")?;
+    let issued_at = DateTime::<Utc>::from_timestamp(iat, 0).ok_or_else(|| {
+        Error::denied(
+            "The Workload Identity Token iat value is not a valid time. The check fails closed.",
+        )
+    })?;
+    if issued_at >= not_after {
+        return Err(Error::denied(
+            "The Workload Identity Token iat must be before exp. The check fails closed.",
+        ));
+    }
+    if now < issued_at {
+        return Err(Error::denied(
+            "The Workload Identity Token is not yet valid. Now is before iat. The check fails closed.",
+        ));
+    }
     if not_after > presentation_expires_at {
         return Err(Error::denied(
             "The Workload Identity Token exp is after the presentation expires_at. Short token life is not kill. Expiry must be the presentation expires_at or earlier. The check fails closed.",
@@ -597,6 +631,9 @@ fn require_token_time(
             "The Workload Identity Token has expired. Now is at or after exp. Short token life is not kill. The check fails closed.",
         ));
     }
+    // Laboratory issuance does not emit `aud`. Verification does not require
+    // or enforce audience. An extra aud claim is ignored so existing tokens
+    // without aud keep verifying.
     Ok(())
 }
 
@@ -768,6 +805,50 @@ fn bytes_32_from_hexadecimal(hexadecimal: &str, field_name: &str) -> Result<[u8;
     let mut array = [0u8; 32];
     array.copy_from_slice(&seed);
     Ok(array)
+}
+
+#[cfg(test)]
+fn sign_custom_workload_identity_token(
+    envelope_secret_hex: &str,
+    laboratory_envelope_public_key_hex: &str,
+    sub: &str,
+    iss: Option<&str>,
+    iat: Option<i64>,
+    exp: i64,
+) -> Result<String> {
+    let public_bytes = bytes_32_from_hexadecimal(
+        laboratory_envelope_public_key_hex,
+        "laboratory Ed25519 envelope public key",
+    )?;
+    let header = json!({
+        "alg": "EdDSA",
+        "typ": LABORATORY_WIT_TYP,
+    });
+    let mut payload = json!({
+        "sub": sub,
+        "exp": exp,
+        "cnf": {
+            "jwk": {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "alg": "EdDSA",
+                "x": URL_SAFE_NO_PAD.encode(public_bytes),
+            }
+        }
+    });
+    if let Some(iss) = iss {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("iss".to_string(), json!(iss));
+    }
+    if let Some(iat) = iat {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("iat".to_string(), json!(iat));
+    }
+    compact_jws(&header, &payload, envelope_secret_hex)
 }
 
 #[cfg(test)]
@@ -1148,6 +1229,131 @@ mod tests {
         assert!(
             error.to_string().contains("missing"),
             "unexpected missing-signature error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_wimse_wit_with_the_wrong_iss_is_refused() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_wimse(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live token");
+        let illegal = sign_custom_workload_identity_token(
+            &envelope_secret(&kernel),
+            &envelope_public(&kernel),
+            &artifact.wimse_uri,
+            Some("wimse://stranger.example"),
+            Some(artifact.presentation.presented_at.timestamp()),
+            artifact.presentation.expires_at.timestamp(),
+        )
+        .expect("sign a token with a foreign issuer");
+        let error = kernel
+            .verify_wimse(
+                &illegal,
+                &artifact.content_digest,
+                artifact.presentation_json.as_bytes(),
+            )
+            .expect_err("a foreign iss must fail closed");
+        assert!(
+            error.to_string().contains("iss"),
+            "unexpected foreign-iss error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_wimse_wit_with_a_future_iat_is_refused() {
+        let (_directory, kernel) = laboratory_kernel();
+        let start = Utc::now();
+        kernel.set_now_for_test(start);
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_wimse(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live token");
+        let future_iat = start.timestamp() + 30;
+        let illegal = sign_custom_workload_identity_token(
+            &envelope_secret(&kernel),
+            &envelope_public(&kernel),
+            &artifact.wimse_uri,
+            Some(LABORATORY_WIT_ISSUER),
+            Some(future_iat),
+            artifact.presentation.expires_at.timestamp(),
+        )
+        .expect("sign a token with a future iat");
+        let error = kernel
+            .verify_wimse(
+                &illegal,
+                &artifact.content_digest,
+                artifact.presentation_json.as_bytes(),
+            )
+            .expect_err("a future iat must fail closed");
+        assert!(
+            error.to_string().contains("iat") || error.to_string().contains("not yet valid"),
+            "unexpected future-iat error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_wimse_wit_missing_iss_or_iat_is_refused() {
+        let (_directory, kernel) = laboratory_kernel();
+        let (instance, capability) = laboratory_capability(&kernel);
+        let artifact = kernel
+            .present_wimse(
+                &instance.id,
+                &capability.id,
+                Some(&holder_proof(&kernel, &instance)),
+                Some(&fresh_challenge(&kernel, &instance)),
+            )
+            .expect("emit a live token");
+        let missing_iss = sign_custom_workload_identity_token(
+            &envelope_secret(&kernel),
+            &envelope_public(&kernel),
+            &artifact.wimse_uri,
+            None,
+            Some(artifact.presentation.presented_at.timestamp()),
+            artifact.presentation.expires_at.timestamp(),
+        )
+        .expect("sign a token without iss");
+        let iss_error = kernel
+            .verify_wimse(
+                &missing_iss,
+                &artifact.content_digest,
+                artifact.presentation_json.as_bytes(),
+            )
+            .expect_err("a missing iss must fail closed");
+        assert!(
+            iss_error.to_string().contains("iss"),
+            "unexpected missing-iss error: {iss_error}"
+        );
+        let missing_iat = sign_custom_workload_identity_token(
+            &envelope_secret(&kernel),
+            &envelope_public(&kernel),
+            &artifact.wimse_uri,
+            Some(LABORATORY_WIT_ISSUER),
+            None,
+            artifact.presentation.expires_at.timestamp(),
+        )
+        .expect("sign a token without iat");
+        let iat_error = kernel
+            .verify_wimse(
+                &missing_iat,
+                &artifact.content_digest,
+                artifact.presentation_json.as_bytes(),
+            )
+            .expect_err("a missing iat must fail closed");
+        assert!(
+            iat_error.to_string().contains("iat"),
+            "unexpected missing-iat error: {iat_error}"
         );
     }
 }

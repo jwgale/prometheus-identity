@@ -70,14 +70,10 @@ impl Store {
         public_key_hex: &str,
         secret_key_hexadecimal: &str,
     ) -> Result<()> {
-        let path = self.member_secret_path(public_key_hex);
-        std::fs::write(&path, secret_key_hexadecimal.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        write_secret_file(
+            &self.member_secret_path(public_key_hex),
+            secret_key_hexadecimal.as_bytes(),
+        )
     }
 
     pub fn register_extra_member_secret_path(&self, path: PathBuf) -> Result<()> {
@@ -136,12 +132,7 @@ impl Store {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        std::fs::write(path, secret_key_hexadecimal.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        write_secret_file(path, secret_key_hexadecimal.as_bytes())?;
         self.register_extra_member_secret_path(path.to_path_buf())?;
         Ok(())
     }
@@ -1218,16 +1209,13 @@ impl Store {
             if !current.is_empty() && trimmed == current {
                 return true;
             }
-            signed_members
-                .iter()
-                .any(|signed| signed.trim() == trimmed)
+            signed_members.iter().any(|signed| signed.trim() == trimmed)
         });
         Ok(issuer)
     }
 
     pub fn save_secret(&self, private_key_hexadecimal: &str) -> Result<()> {
-        fs::write(self.secret_path(), private_key_hexadecimal.as_bytes())?;
-        Ok(())
+        write_secret_file(&self.secret_path(), private_key_hexadecimal.as_bytes())
     }
 
     pub fn load_secret(&self) -> Result<String> {
@@ -1236,19 +1224,10 @@ impl Store {
     }
 
     pub fn save_biscuit_secret(&self, private_key_hexadecimal: &str) -> Result<()> {
-        fs::write(
-            self.biscuit_secret_path(),
+        write_secret_file(
+            &self.biscuit_secret_path(),
             private_key_hexadecimal.as_bytes(),
-        )?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(
-                self.biscuit_secret_path(),
-                fs::Permissions::from_mode(0o600),
-            )?;
-        }
-        Ok(())
+        )
     }
 
     pub fn load_biscuit_secret(&self) -> Result<String> {
@@ -1703,13 +1682,7 @@ impl Store {
         if let Some(parent_directory) = path.parent() {
             fs::create_dir_all(parent_directory)?;
         }
-        fs::write(&path, private_key_hexadecimal.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        write_secret_file(&path, private_key_hexadecimal.as_bytes())
     }
 
     pub fn load_holder_secret(&self, instance_id: &str) -> Result<String> {
@@ -2132,19 +2105,17 @@ impl Store {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(source, dest)?;
-        #[cfg(unix)]
+        if dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.ends_with(".secret"))
+            .unwrap_or(false)
         {
-            if dest
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.ends_with(".secret"))
-                .unwrap_or(false)
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dest, fs::Permissions::from_mode(0o600))?;
-            }
+            let bytes = fs::read(source)?;
+            write_secret_file(dest, &bytes)?;
+            return Ok(());
         }
+        fs::copy(source, dest)?;
         Ok(())
     }
 
@@ -2299,6 +2270,64 @@ impl Store {
     }
 }
 
+/// Write a secret file with owner-only permissions.
+///
+/// On Unix the file is created with mode `0o600` (before umask is applied to
+/// the create mode, then permissions are set to `0o600` regardless of umask)
+/// and renamed into place so a world-readable destination is never left
+/// behind. Non-Unix platforms write the bytes without a POSIX mode.
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = secret_temp_path(path);
+    let write_tmp = || -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp_path, bytes)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = write_tmp() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn secret_temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
 /// Parse public_key from an issuer_member_add note.
 /// Skip previous_public_key and current_public_key. Skip a note that does not parse.
 /// Do not panic.
@@ -2397,4 +2426,100 @@ fn sealed_key_and_kill_date_from_accept_note(note: &str) -> Option<(String, Date
     };
     let parsed = DateTime::parse_from_rfc3339(kill_token).ok()?;
     Some((public_key, parsed.with_timezone(&Utc)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[cfg(unix)]
+    fn unix_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .expect("read secret metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn save_secret_writes_issuer_secret_with_owner_read_write_only() {
+        let directory = tempdir().expect("create a temporary directory");
+        let store = Store::new(directory.path());
+        store
+            .create_directories()
+            .expect("create store directories");
+        store.save_secret("ab").expect("write issuer.secret");
+        assert!(store.secret_path().exists(), "issuer.secret must exist");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                unix_mode(&store.secret_path()),
+                0o600,
+                "issuer.secret must be owner-read-write only"
+            );
+        }
+        assert_eq!(store.load_secret().expect("load issuer.secret"), "ab");
+    }
+
+    #[test]
+    fn save_biscuit_holder_and_member_secrets_use_the_same_owner_only_mode() {
+        let directory = tempdir().expect("create a temporary directory");
+        let store = Store::new(directory.path());
+        store
+            .create_directories()
+            .expect("create store directories");
+        store
+            .save_biscuit_secret("cd")
+            .expect("write biscuit.secret");
+        store
+            .save_holder_secret("instance-one", "ef")
+            .expect("write a holder secret");
+        store
+            .save_member_secret("public-key-one", "12")
+            .expect("write a member secret");
+        #[cfg(unix)]
+        {
+            assert_eq!(unix_mode(&store.biscuit_secret_path()), 0o600);
+            assert_eq!(unix_mode(&store.holder_secret_path("instance-one")), 0o600);
+            assert_eq!(
+                unix_mode(&store.member_secret_path("public-key-one")),
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn save_secret_replaces_a_world_readable_issuer_secret() {
+        let directory = tempdir().expect("create a temporary directory");
+        let store = Store::new(directory.path());
+        store
+            .create_directories()
+            .expect("create store directories");
+        let path = store.secret_path();
+        fs::write(&path, b"old").expect("plant a world-readable issuer.secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                .expect("plant world-readable mode");
+            assert_eq!(unix_mode(&path), 0o644);
+        }
+        store
+            .save_secret("new-secret")
+            .expect("replace issuer.secret");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                unix_mode(&path),
+                0o600,
+                "replacing issuer.secret must not keep a world-readable mode"
+            );
+        }
+        assert_eq!(
+            store.load_secret().expect("load replaced issuer.secret"),
+            "new-secret"
+        );
+    }
 }

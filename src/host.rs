@@ -15,10 +15,10 @@ use crate::records::InstanceStatus;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Deserialize)]
 struct CheckRequest {
@@ -865,44 +865,97 @@ fn holder_proof_from_wimse_request(request: &CheckWimseRequest) -> Option<Holder
     )
 }
 
+/// Maximum headers-plus-body size the loopback host will accept.
+const HTTP_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Overall deadline for reading one HTTP request. This is not per-read.
+const HTTP_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+fn http_request_too_large() -> Error {
+    Error::kernel("The HTTP request is larger than one megabyte.")
+}
+
+fn http_request_deadline_elapsed() -> Error {
+    Error::kernel("The HTTP request read deadline elapsed.")
+}
+
+fn map_http_read_error(error: std::io::Error) -> Error {
+    if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+        http_request_deadline_elapsed()
+    } else {
+        Error::kernel(error.to_string())
+    }
+}
+
+fn remaining_http_deadline(deadline: Instant) -> Result<Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(remaining) if !remaining.is_zero() => Ok(remaining),
+        _ => Err(http_request_deadline_elapsed()),
+    }
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>)> {
+    read_http_request_bounded(stream, HTTP_MAX_REQUEST_BYTES, HTTP_READ_DEADLINE)
+}
+
+fn read_http_request_bounded(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<(String, Vec<u8>)> {
+    let deadline = Instant::now() + deadline;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(remaining_http_deadline(deadline)?))
         .map_err(|error| Error::kernel(error.to_string()))?;
     let mut buffer = Vec::new();
     let mut block = [0u8; 1024];
     loop {
-        let count = stream
-            .read(&mut block)
+        if buffer.len() > max_bytes {
+            return Err(http_request_too_large());
+        }
+        stream
+            .set_read_timeout(Some(remaining_http_deadline(deadline)?))
             .map_err(|error| Error::kernel(error.to_string()))?;
+        let count = stream.read(&mut block).map_err(map_http_read_error)?;
         if count == 0 {
             break;
         }
         buffer.extend_from_slice(&block[..count]);
+        if buffer.len() > max_bytes {
+            return Err(http_request_too_large());
+        }
         if let Some(split) = find_header_end(&buffer) {
+            if split > max_bytes {
+                return Err(http_request_too_large());
+            }
             let header_text = String::from_utf8_lossy(&buffer[..split]).to_string();
-            let content_length = content_length_from_headers(&header_text);
+            let content_length = content_length_from_headers(&header_text)?;
             let body_start = split + 4;
-            while buffer.len() < body_start + content_length {
-                let count = stream
-                    .read(&mut block)
+            let total = body_start
+                .checked_add(content_length)
+                .ok_or_else(http_request_too_large)?;
+            if total > max_bytes {
+                return Err(http_request_too_large());
+            }
+            while buffer.len() < total {
+                stream
+                    .set_read_timeout(Some(remaining_http_deadline(deadline)?))
                     .map_err(|error| Error::kernel(error.to_string()))?;
+                let count = stream.read(&mut block).map_err(map_http_read_error)?;
                 if count == 0 {
                     break;
                 }
                 buffer.extend_from_slice(&block[..count]);
+                if buffer.len() > max_bytes {
+                    return Err(http_request_too_large());
+                }
             }
             let body = if buffer.len() >= body_start {
-                buffer[body_start..].to_vec()
+                let end = total.min(buffer.len());
+                buffer[body_start..end].to_vec()
             } else {
                 Vec::new()
             };
             return Ok((header_text, body));
-        }
-        if buffer.len() > 1024 * 1024 {
-            return Err(Error::kernel(
-                "The HTTP request is larger than one megabyte.",
-            ));
         }
     }
     Err(Error::kernel("The HTTP request ended before the headers."))
@@ -912,10 +965,11 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn content_length_from_headers(headers: &str) -> usize {
-    header_value(headers, "content-length")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+fn content_length_from_headers(headers: &str) -> Result<usize> {
+    match header_value(headers, "content-length") {
+        None => Ok(0),
+        Some(value) => value.parse().map_err(|_| http_request_too_large()),
+    }
 }
 
 fn header_value(headers: &str, name: &str) -> Option<String> {
@@ -2056,8 +2110,32 @@ fn issuer_public_json(kernel: &Kernel) -> Result<String> {
     .map_err(Error::from)
 }
 
+fn write_http_request_error(stream: &mut TcpStream, error: Error) -> Result<()> {
+    let text = error.to_string();
+    let (status, reason) = if text.contains("larger than one megabyte") {
+        (413, "Payload Too Large")
+    } else if text.contains("read deadline") {
+        (408, "Request Timeout")
+    } else {
+        (400, "Bad Request")
+    };
+    write_json_response(
+        stream,
+        status,
+        reason,
+        &serde_json::json!({
+            "result": "refused",
+            "reason": text
+        })
+        .to_string(),
+    )
+}
+
 fn handle_client(kernel: &Kernel, stream: &mut TcpStream, mode: &HostMode) -> Result<()> {
-    let (headers, body) = read_http_request(stream)?;
+    let (headers, body) = match read_http_request(stream) {
+        Ok(pair) => pair,
+        Err(error) => return write_http_request_error(stream, error),
+    };
     let request_line = headers.lines().next().unwrap_or("");
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let method = parts.first().copied().unwrap_or("");
@@ -2925,6 +3003,64 @@ mod tests {
         let error = require_loopback("0.0.0.0:18765").expect_err("all interfaces must be refused");
         assert!(error.to_string().contains("loopback"));
         require_loopback("127.0.0.1:18765").expect("127.0.0.1 must be accepted");
+    }
+
+    #[test]
+    fn an_http_body_larger_than_one_megabyte_is_refused_with_413() {
+        use crate::kernel::Kernel;
+        use tempfile::tempdir;
+
+        let directory = tempdir().expect("create a temporary directory");
+        let kernel = Kernel::open(directory.path());
+        kernel.initialize().expect("initialize the issuer");
+        let too_large = super::HTTP_MAX_REQUEST_BYTES + 1;
+        let request = format!(
+            "POST /check HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {too_large}\r\nConnection: close\r\n\r\n"
+        );
+        let response = exchange_one_http_request(&kernel, &request);
+        assert!(
+            response.starts_with("HTTP/1.1 413"),
+            "an oversized Content-Length must return 413 without reading the body: {response}"
+        );
+        let payload = http_body(&response);
+        assert!(
+            payload.contains("larger than one megabyte"),
+            "the 413 body must name the size refuse: {payload}"
+        );
+    }
+
+    #[test]
+    fn an_http_read_that_misses_the_overall_deadline_fails_closed() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback test listener");
+        let address = listener
+            .local_addr()
+            .expect("read the bound loopback address");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener
+                    .accept()
+                    .expect("accept one loopback test connection");
+                let error = super::read_http_request_bounded(
+                    &mut stream,
+                    super::HTTP_MAX_REQUEST_BYTES,
+                    Duration::from_millis(50),
+                )
+                .expect_err("an unfinished request must miss the overall deadline");
+                assert!(
+                    error.to_string().contains("read deadline"),
+                    "unexpected deadline error: {error}"
+                );
+            });
+            let mut client = TcpStream::connect(address).expect("connect to the test host");
+            client
+                .write_all(b"POST /check HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .expect("write incomplete headers");
+            std::thread::sleep(Duration::from_millis(80));
+        });
     }
 
     #[test]
@@ -6317,8 +6453,7 @@ mod tests {
             "POST /birth with only one outside member must name the missing-secret refuse: {one_payload}"
         );
         assert!(
-            dest
-                .store()
+            dest.store()
                 .list_instances()
                 .expect("list instances after one-member refuse")
                 .is_empty(),
